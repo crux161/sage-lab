@@ -1,0 +1,209 @@
+# Mochi Club — powered by SAGE·Lab
+
+**Mochi Club** (餅部, read **mochibu**), *powered by SAGE·Lab*, is a standalone
+desktop editor and designer for visually authoring scenes, materials, assets,
+scripts, sequences, and game builds.
+
+It is maintained as a **separate project** from [SAGE](https://github.com/crux161/sage).
+**SAGE is NEVER embedded or statically compiled into SAGE-Lab.** Instead,
+SAGE-Lab provides a **Settings / Preferences UI** that ingests, inspects, and
+validates versioned engine SDK `.zip` bundles (starting with
+`sage-sdk-<ver>-<triple>.zip` via `sage-sdk.json` + SHA-256 content hashes) and
+loads the selected engine version dynamically at runtime (`dlopen()` of
+`libsage_sdk.dylib` / `libsage_pack_shared.dylib` + SDK CLI tools). This lets
+creators maintain multiple versions of SAGE — and other engines over time —
+side-by-side without ever rebuilding the editor.
+
+The exact same Settings / Preferences ingestion & inspection model applies to
+**host and cross-compilation toolchains** (such as **NIMBUS / KUMO**
+cross-toolchains via `NIMBUS-SDK.json` / `versions.json`), enabling project
+builds and exports across desktop and custom target platforms.
+
+> **Status:** E0 is implemented and locally validated on macOS: docking app,
+> SDK/toolchain Preferences, verified ZIP import, dynamic engine/build-library
+> loading, and two shared-device Vulkan viewports. Published-SDK CI is wired
+> through a URL + SHA-256 workflow dispatch; a hosted run still needs a published
+> pack. See [E0](docs/E0.md), [editor direction](docs/EDITOR_DIRECTION.md), and
+> [SEED.md](SEED.md).
+
+The authoring direction combines Flax-inspired game-making workflows with
+Blender-like workspaces and interactions, using an original implementation.
+A reusable node canvas is a core part of the planned material and scripting
+tools. See [editor direction](docs/EDITOR_DIRECTION.md) for the scope and the
+commercial/console integration boundaries.
+
+**NodoUI** is the editor's visual language: restrained graphite and sage,
+deliberate spacing, M PLUS 2 typography, M PLUS 1 Code for code and precise data,
+Geist Pixel for small supporting text, and Phosphor icons. Its compact command
+shelf and `Cmd+K` command search expose the available tools.
+**Preferences → Appearance** provides Balanced/Compact
+density and font specimens. See the [NodoUI specification](docs/NODOUI.md).
+
+## Design Principles
+
+- **Strict one-way dependency & zero embedding:** `Editor -> ingested Engine SDK zip`
+  at runtime; **SAGE is NEVER embedded into SAGE-Lab** and `Engine -> Editor`
+  never exists.
+- **Runtime SDK `.zip` ingestion & multi-version registry:** Users import
+  published engine SDK `.zip` packs via **Settings / Preferences**. SAGE-Lab
+  inspects `sage-sdk.json`, verifies ABI compatibility and SHA-256 integrity,
+  and maintains a versioned local SDK registry supporting multiple versions of
+  the same engine (or additional engine backends).
+- **Configurable host & cross-toolchains:** Toolchains (host C/C++ compilers,
+  `glslc`, and cross-toolchains such as **NIMBUS / KUMO**) are ingested,
+  inspected, and configured through the same Settings / Preferences UI rather
+  than hardcoded into the editor.
+- **Engine-agnostic core:** Editor panels (`viewport`, `inspector`,
+  `asset_browser`, `timeline`, `export`) interact with abstract interfaces in
+  `src/engine/`; engine-specific runtime adapters live under `src/backends/`
+  (starting with `src/backends/sage/` dynamically loading `libsage_sdk` /
+  `libsage_pack_shared`).
+- **In-process dynamic authoring:** Loaded engine SDK shared libraries run
+  in-process for responsive gizmo interaction, live material/script reload, and
+  deterministic timeline scrubbing without IPC overhead — while staying 100%
+  decoupled from the `sage-lab` binary at compile time.
+- **Clean export boundary:** Exported games are built using a configured
+  toolchain + engine SDK's static archives and permissive runtime player —
+  **no SAGE-Lab object code ships in exported builds**.
+- **Socket, not bridge (console export):** Console export is dispatched through
+  an external plugin registry. No NDA-gated console SDK code lives in this
+  public repository.
+
+## Initial Stack
+
+| Layer | Choice | License | Notes |
+| --- | --- | --- | --- |
+| Language | C++17 | — | Loads engine SDK C99 ABIs dynamically via `dlopen()` / `dlsym()` |
+| Desktop UI | Dear ImGui (`docking` branch) | MIT | Vendored submodule (`third_party/imgui`) |
+| Windowing & Input | SDL3 | zlib | Vendored submodule (`third_party/SDL`), optional system override |
+| Build System | CMake (3.20+) | BSD-3 | macOS-first delivery; cross-platform-ready architecture |
+| Engine SDKs | Versioned `.zip` packs (SAGE first: `sage-sdk-*.zip`) | Apache-2.0 (SAGE) | Ingested & inspected at runtime via Settings / Preferences (never embedded) |
+| Toolchains | Host & cross-toolchain packs (e.g., NIMBUS / KUMO) | — | Ingested & inspected at runtime via Settings / Preferences |
+| Project Format | `.sagelab` (JSON) | — | Git-diffable project manifest pinning engine SDK & toolchain IDs |
+
+## Repository Layout
+
+```text
+sage-lab/
+├── CMakeLists.txt          # Top-level CMake foundation
+├── LICENSE                 # Mozilla Public License 2.0 (MPL-2.0)
+├── README.md
+├── SEED.md                 # Original SAGE-Lab editor proposal
+├── cmake/                  # CMake helper modules and SDK finders
+├── docs/                   # Architecture notes and specs
+├── plugins/                # First-party MPL-2.0 plugins
+├── src/
+│   ├── app/                # Main loop, dock layout, command routing
+│   ├── engine/             # Engine-agnostic host & SDK adapter interfaces
+│   ├── backends/
+│   │   └── sage/           # In-process SAGE SDK pack adapter
+│   ├── project/            # .sagelab manifest model, VCS helpers
+│   ├── asset_browser/      # Asset database view, thumbnails, import
+│   ├── viewport/           # Engine viewport host, selection, gizmos
+│   ├── inspector/          # Schema-driven reflective property panels
+│   ├── timeline/           # Deterministic replay scrubbing
+│   ├── material_editor/    # Material parameter/graph authoring & previews
+│   ├── build/              # Incremental asset-build integration
+│   └── export/             # Export pipeline + console plugin registry
+├── tests/                  # Headless validation, compatibility & journal tests
+└── third_party/            # Vendored permissive submodules (ImGui, SDL3)
+```
+
+## Getting Started
+
+### Clone with Submodules
+
+```sh
+git clone --recursive <repo-url> sage-lab
+```
+
+If already cloned without submodules:
+
+```sh
+git submodule update --init --recursive
+```
+
+### Prerequisites (macOS-first)
+
+- CMake 3.20+ and Ninja (recommended)
+- C++17 toolchain (Xcode Command Line Tools or LLVM Clang)
+- LibArchive, OpenSSL Crypto and json-c
+- Vulkan headers + MoltenVK for SAGE viewports (an SDK-free setup window also
+  builds with Vulkan disabled)
+- At runtime (never compile-time): a published `sage-sdk-<ver>-<triple>.zip`
+  bundle imported through **Settings / Preferences -> Engine SDKs**, plus any
+  desired host or cross-toolchains (e.g., NIMBUS/KUMO) imported through
+  **Settings / Preferences -> Toolchains**.
+
+### Configure (Standalone — Zero Embedded Engine)
+
+```sh
+brew install cmake ninja libarchive openssl json-c vulkan-headers vulkan-loader molten-vk
+cmake -S . -B build -G Ninja \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix libarchive);$(brew --prefix openssl);$(brew --prefix json-c)"
+cmake --build build --parallel
+./build/sage-lab.app/Contents/MacOS/sage-lab
+```
+
+Open **Mochi Club → Preferences…** (`Cmd+,`) to import an SDK ZIP, inspect its
+formats/capabilities, and choose **Use SDK**. The editor remembers the selected
+engine, toolchain and dock layout. **View → Reset workspace** restores the
+initial workspace. Toolchains can be registered from installed NIMBUS/KUMO
+directories, a `sagelab-toolchain.json` folder, or explicit host compiler paths.
+
+For a runtime check against an external packaged artifact:
+
+```sh
+cmake -S . -B build -DSAGELAB_TEST_SAGE_SDK_ZIP=/path/to/sage-sdk-version-target.zip
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+```
+
+Use `--help` for CLI validation, runtime smoke tests, registry overrides and
+bounded GUI runs. [E0 notes](docs/E0.md) describe the ABI contract and limits.
+
+Useful CMake options:
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `SAGELAB_USE_SYSTEM_SDL3` | `OFF` | Use a preinstalled system SDL3 (`find_package(SDL3)`) instead of building `third_party/SDL` |
+| `SAGELAB_ENABLE_VULKAN` | `ON` | Include Dear ImGui's Vulkan backend (`imgui_impl_vulkan`) when Vulkan headers are found |
+| `SAGELAB_BUILD_TESTS` | `ON` | Enable importer/toolchain regression tests (Python 3 required) |
+| `SAGELAB_TEST_SAGE_SDK_ZIP` | `""` | Optional path to a packaged `sage-sdk-*.zip` used **only** by runtime ingestion integration tests (never linked into `sage-lab`) |
+
+## Planned Milestones
+
+Detailed exit criteria live in [SEED.md](SEED.md) (§8):
+
+- **E0 — Implemented; published-artifact CI run pending:** SDL3 + ImGui docking window, SDK/toolchain Preferences, verified ZIP import, persistent multi-version registry, dynamic SAGE and build-library loading, two cleared Vulkan viewports, importer regressions and a published-SDK CI workflow.
+- **E1 — Project model & asset browser:** `.sagelab` manifest (pinning engine SDK & toolchain IDs), asset database, incremental asset rebuilds via dynamic `libsage_pack_shared`, import flow.
+- **E2 — Scene viewport, selection, gizmos & undo:** Stable GUID selection, transform gizmos, grid/snap, deterministic command journal.
+- **E3 — Reflective inspector:** Schema-driven property panels generated from engine reflection metadata.
+- **E4 — Play-in-editor & deterministic timeline:** In-process play/pause/stop, hot-reload, replay scrubbing.
+- **E5 — Asset & material editors:** Material, texture, audio bank, schema, and volume authoring views.
+- **E6 — Export pipeline & console plugin registry:** Standalone game packaging using configured host/cross-toolchains (e.g., NIMBUS/KUMO), external console plugin dispatch, license manifest gate.
+
+## Upstream Engine Prerequisites (SAGE)
+
+Status of upstream SAGE prerequisites (see `sage/docs/ROADMAP.md` S0–S6):
+
+1. **[Done — S0]** Versioned SDK install pack & `.zip` bundle (`sage-sdk.json`, SHA-256 manifest, headers, static libs, loadable `libsage_sdk.dylib` / `libsage_pack_shared.dylib`, `bin/sage_pack`).
+2. **[Done — S0]** Explicit top-level permissive `LICENSE` (Apache-2.0) and license/reverse-dependency CI gate in SAGE.
+3. **[Done — S1]** Native Vulkan device/texture interop, multi-viewport/offscreen output textures, multi-swapchain handles, external SDL3 window hooks, and desktop authoring vs. KUMO 128 MiB VRAM budget separation.
+4. **[Done — S2]** `libsage_pack` incremental build library with dependency/hash cache, delta patch overlays, deduplicated codecs, and `SAGEPAK2` entry/cold-trailer enumeration.
+5. **[Planned — S3]** Persistent `SageGuid` identifiers, entity hierarchy, and `SAGEBIN1` scenes (unblocks E2).
+6. **[Planned — S4]** Editor-reflective `SAGEBIN1` schema metadata (`SCHM` + strippable `META` chunk) (unblocks E3).
+7. **[Planned — S5]** PIE sim/render split & unified deterministic replay snapshots (unblocks E4).
+8. **[Planned — S6]** Formalized `SageConsoleOps` platform-layer vtable & standalone `sage_player` (unblocks E6).
+
+## Licensing
+
+- **SAGE-Lab / Mochibu** source files are licensed under the **Mozilla Public
+  License 2.0 (MPL-2.0)** — see [LICENSE](LICENSE). File-level copyleft keeps
+  modifications to the editor itself open while allowing linkage against
+  permissive engine SDKs, proprietary editor plugins, and external NDA-gated
+  console platform plugins.
+- **Third-party submodules** in `third_party/` remain under their respective
+  permissive upstream licenses — see [third_party/README.md](third_party/README.md).
+- **Exported games** contain zero SAGE-Lab code and may be distributed under
+  any license permitted by the chosen engine SDK and user assets.

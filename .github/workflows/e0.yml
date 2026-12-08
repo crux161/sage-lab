@@ -1,0 +1,66 @@
+name: E0 editor and SDK ingestion
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      sdk_url:
+        description: Published macOS arm64 sage-sdk ZIP HTTPS URL
+        required: true
+        type: string
+      sdk_sha256:
+        description: SHA-256 of the published ZIP
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  editor:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install editor dependencies
+        run: brew install cmake ninja libarchive openssl json-c vulkan-headers vulkan-loader molten-vk
+      - name: Download pinned published SDK
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SDK_URL: ${{ inputs.sdk_url }}
+          SDK_SHA256: ${{ inputs.sdk_sha256 }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from urllib.parse import urlparse
+          assert urlparse(os.environ['SDK_URL']).scheme == 'https', 'SDK URL must use HTTPS'
+          assert re.fullmatch(r'[0-9a-fA-F]{64}', os.environ['SDK_SHA256']), 'Invalid SHA-256'
+          PY
+          curl --fail --location --proto '=https' --tlsv1.2 --output "$RUNNER_TEMP/sage-sdk.zip" "$SDK_URL"
+          SDK_PATH="$RUNNER_TEMP/sage-sdk.zip" python3 - <<'PY'
+          import hashlib, os
+          with open(os.environ['SDK_PATH'], 'rb') as f:
+              digest = hashlib.file_digest(f, 'sha256').hexdigest()
+          assert digest == os.environ['SDK_SHA256'].lower(), 'Published SDK hash mismatch'
+          PY
+      - name: Configure editor with zero engine build dependencies
+        env:
+          TEST_PUBLISHED_SDK: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          args=()
+          if [ "$TEST_PUBLISHED_SDK" = true ]; then
+            args+=("-DSAGELAB_TEST_SAGE_SDK_ZIP=$RUNNER_TEMP/sage-sdk.zip")
+          fi
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix libarchive);$(brew --prefix openssl);$(brew --prefix json-c)" \
+            "${args[@]}"
+      - name: Build
+        run: cmake --build build --parallel 3
+      - name: Test importer and optional published runtime
+        run: ctest --test-dir build --output-on-failure
+      - name: Check editor has no engine link dependency
+        run: |
+          if otool -L build/sage-lab.app/Contents/MacOS/sage-lab | tail -n +2 | grep -E 'libsage_(sdk|pack)'; then
+            exit 1
+          fi

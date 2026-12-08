@@ -1,0 +1,42 @@
+# Build directories
+/build/
+/build-*/
+/cmake-build-*/
+/out/
+/CMakeFiles/
+/CMakeCache.txt
+/compile_commands.json
+/.cache/
+
+# Local unpacked engine SDK packs (imported externally, never committed)
+/sage-sdk/
+/sdk/
+*.sagepack
+
+# Runtime / editor state
+imgui.ini
+*.log
+
+# Compiled artifacts
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.dSYM/
+
+# OS & IDE files
+.DS_Store
+**/.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+resources/refernece/
+resources/UI_icons_free-to-use.textClipping
+SEED.md
+docs/

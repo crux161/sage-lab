@@ -1,0 +1,36 @@
+{
+  "phosphor": {
+    "version": "2.1.2",
+    "source": "https://registry.npmjs.org/@phosphor-icons/web/-/web-2.1.2.tgz",
+    "integrity": "sha512-rPAR9o/bEcp4Cw4DEeZHXf+nlGCMNGkNDRizYHM47NLxz9vvEHp/Tt6FMK1NcWadzw/pFDPnRBGi/ofRya958A=="
+  },
+  "mplus2": {
+    "source": "User-provided M_PLUS_2,Pixelify_Sans.zip",
+    "faces": [
+      "Regular",
+      "Medium"
+    ]
+  },
+  "mplus1code": {
+    "source": "https://raw.githubusercontent.com/google/fonts/e20f9bdde5d8538dcef0c95022d1d3d12acbc453/ofl/mplus1code/MPLUS1Code%5Bwght%5D.ttf",
+    "google_fonts_commit": "e20f9bdde5d8538dcef0c95022d1d3d12acbc453"
+  },
+  "sha256": {
+    "README.md": "2a462605dd12472d8ac40718cd309afe46bae870d5e0481798bbd5ea6c32bb6d",
+    "icons/Phosphor.ttf": "06b91e022b7ee899a63efced879392a74f0bacbda54e4467e9f663220d173a10",
+    "icons/upstream.css": "873761b8711147dc516b6102936e9ad005f3a3015349efcde1a496f0326f1051",
+    "icons/LICENSE.txt": "687fbe52d0eb5c2353eca27a4037e889145ee0b584d3b1abf67581c4a4a4e47c",
+    "fonts/OFL-MPLUS2.txt": "5305b4d95181a4e073c130099321b7a9398f15c78aa048ce7bc27ac6785165ed",
+    "fonts/MPLUS1Code.ttf": "ff68678c5bd7e9d9d6ab6d57e4355aabe30f6b8f8bff9bd59baf6a7807dcfd36",
+    "fonts/OFL-GeistPixel.txt": "c48cdf84ec4da49dea8d3ec98919fe05391f8d224982660f578cf8ba55e6a17e",
+    "fonts/MPLUS2-Regular.ttf": "f3ca7771294a9ba2b3178892477529009d5eb4cc35deab21dd6ed6be6ee9966c",
+    "fonts/OFL-MPLUS1Code.txt": "04971e3fcee60b247395150d93b3616f6a0b092572332c96187b472976553abc",
+    "fonts/MPLUS2-Medium.ttf": "32ec5eae07e9f5c06720128be5635827c149518e37a35cbcff684136a66c0db2",
+    "fonts/GeistPixel.ttf": "61dc924de79b30f29fc1e3be84f47b9a8e2efcefe8d1cb839de4ef6624e77650"
+  },
+  "geist_pixel": {
+    "source": "User-provided Geist_Pixel.zip",
+    "face": "GeistPixel-Regular-VariableFont_ELSH.ttf",
+    "usage": "Small supporting text"
+  }
+}

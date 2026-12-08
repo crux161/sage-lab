@@ -1,0 +1,17 @@
+if(SAGELAB_TEST_SAGE_SDK_ZIP)
+    add_test(NAME sdk_pack_validation COMMAND sage-lab --validate-sdk "${SAGELAB_TEST_SAGE_SDK_ZIP}")
+    add_test(NAME sdk_runtime_viewports COMMAND sage-lab --smoke-sdk "${SAGELAB_TEST_SAGE_SDK_ZIP}")
+    set_tests_properties(sdk_pack_validation sdk_runtime_viewports PROPERTIES TIMEOUT 120)
+endif()
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+if(APPLE)
+    set(_host "${CMAKE_SYSTEM_PROCESSOR}-apple-darwin")
+elseif(WIN32)
+    set(_host "${CMAKE_SYSTEM_PROCESSOR}-windows-msvc")
+else()
+    set(_host "${CMAKE_SYSTEM_PROCESSOR}-unknown-linux-gnu")
+endif()
+add_test(NAME sdk_import_regressions COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_sdk_validation.py" "$<TARGET_FILE:sage-lab>" "${_host}")
+set_tests_properties(sdk_import_regressions PROPERTIES TIMEOUT 120)
+
