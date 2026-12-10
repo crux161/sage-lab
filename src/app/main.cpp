@@ -20,7 +20,7 @@ struct TempDirectory {
 int main(int argc, char** argv) {
     try {
         lab::fs::path registryPath, sdkZip, toolchainRoot, projectPath, buildAssetsPath, screenshotPath;
-        std::string sceneName;
+        std::string sceneName, assetName, entityName;
         bool validate = false, smoke = false, preferences = false; int frames = 0, windowWidth = 1440, windowHeight = 900;
         for (int i = 1; i < argc; ++i) {
             std::string option(argv[i]);
@@ -32,6 +32,8 @@ int main(int argc, char** argv) {
             else if (option == "--import-toolchain") toolchainRoot = value();
             else if (option == "--project") projectPath = value();
             else if (option == "--scene") sceneName = value();
+            else if (option == "--asset") assetName = value();
+            else if (option == "--entity") entityName = value();
             else if (option == "--build-assets") buildAssetsPath = value();
             else if (option == "--screenshot") screenshotPath = value();
             else if (option == "--window") {
@@ -51,6 +53,8 @@ int main(int argc, char** argv) {
                           << "  --import-toolchain <root>   Inspect and register a toolchain\n"
                           << "  --project <path>            Open a .sagelab project on launch\n"
                           << "  --scene <name>              Open one of the project's scenes on launch (needs --project)\n"
+                          << "  --entity <label>            Select an entity of that scene on launch (needs --scene)\n"
+                          << "  --asset <name>              Select a project asset on launch; schemas open in the Inspector\n"
                           << "  --build-assets <path>       Build a project's assets headlessly with its pinned SDK\n"
                           << "  --registry <directory>      Override the local registry\n"
                           << "  --preferences              Open Preferences on launch\n"
@@ -62,6 +66,8 @@ int main(int argc, char** argv) {
         }
         if (!screenshotPath.empty() && frames == 0) throw std::runtime_error("--screenshot requires --frames");
         if (!sceneName.empty() && projectPath.empty()) throw std::runtime_error("--scene requires --project");
+        if (!assetName.empty() && projectPath.empty()) throw std::runtime_error("--asset requires --project");
+        if (!entityName.empty() && sceneName.empty()) throw std::runtime_error("--entity requires --scene");
         TempDirectory temporary;
         if (registryPath.empty()) {
             if (validate || smoke) {
@@ -120,6 +126,6 @@ int main(int argc, char** argv) {
             for (const auto& diagnostic : report.diagnostics) std::cout << diagnostic << '\n';
             return 0;
         }
-        return lab::runEditor(registry, frames, preferences, projectPath, sceneName, screenshotPath, windowWidth, windowHeight);
+        return lab::runEditor(registry, frames, preferences, projectPath, sceneName, screenshotPath, windowWidth, windowHeight, assetName, entityName);
     } catch (const std::exception& e) { std::cerr << "SAGE·Lab: " << e.what() << '\n'; return 1; }
 }

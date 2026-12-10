@@ -141,6 +141,19 @@ class SageWorld final : public SceneWorld {
         if (value) ok(c.set(w, e, value), std::string("Set ") + what);
         else if (c.get(w, e)) ok(c.remove(w, e), std::string("Remove ") + what);
     }
+    template<class T> static std::optional<std::vector<uint8_t>> bytesOf(const T* value) {
+        if (!value) return std::nullopt;
+        std::vector<uint8_t> out(sizeof(T));
+        std::memcpy(out.data(), value, sizeof(T));
+        return out;
+    }
+    template<class T> static std::optional<T> valueOf(const std::optional<std::vector<uint8_t>>& bytes, const std::string& type) {
+        if (!bytes) return std::nullopt;
+        if (bytes->size() != sizeof(T)) throw std::runtime_error(type + " data has the wrong size");
+        T value;
+        std::memcpy(&value, bytes->data(), sizeof(T));
+        return value;
+    }
 public:
     SageWorld(std::shared_ptr<Api> api, abi::World* world) : api_(std::move(api)), world_(world) {}
     ~SageWorld() override { api_->worldDestroy(world_); }
@@ -235,6 +248,26 @@ public:
         else setOptional<abi::Transform>(api_->transform, world_, entity(g), nullptr, "transform");
     }
     void setLabel(Guid g, const std::string& label) override { ok(api_->setLabel(world_, entity(g), label.c_str()), "Rename entity"); }
+    // Components the inspector edits through SAGE's reflected type schemas. The
+    // built-in schemas use offsetof on these very structs, so bytes map 1:1.
+    std::vector<std::string> componentTypes() const override { return {"SagePhysicsBody", "SageAudioTrigger"}; }
+    std::optional<std::vector<uint8_t>> component(Guid g, const std::string& type) const override {
+        const auto e = entity(g);
+        if (type == "SagePhysicsBody") return bytesOf(api_->physics.get(world_, e));
+        if (type == "SageAudioTrigger") return bytesOf(api_->audio.get(world_, e));
+        throw std::runtime_error("Scenes have no " + type + " component");
+    }
+    void setComponent(Guid g, const std::string& type, const std::optional<std::vector<uint8_t>>& bytes) override {
+        const auto e = entity(g);
+        if (type == "SagePhysicsBody") {
+            auto body = valueOf<abi::PhysicsBody>(bytes, type);
+            if (body) body->backendHandle = 0; // runtime-only; editor worlds have no physics backend
+            setOptional(api_->physics, world_, e, body ? &*body : nullptr, "collider");
+        } else if (type == "SageAudioTrigger") {
+            auto audio = valueOf<abi::AudioTrigger>(bytes, type);
+            setOptional(api_->audio, world_, e, audio ? &*audio : nullptr, "audio trigger");
+        } else throw std::runtime_error("Scenes have no " + type + " component");
+    }
     std::optional<PickHit> pick(math::Vec3 origin, math::Vec3 direction, float maxDistance) const override {
         abi::PickHit hit{};
         const auto r = api_->pick(world_, origin.data(), direction.data(), maxDistance, abi::PickIncludeTriggers, &hit);

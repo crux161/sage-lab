@@ -40,9 +40,11 @@ add_library(sagelab_core STATIC
     src/project/project.cpp
     src/project/journal.cpp
     src/project/scene_document.cpp
+    src/project/schema_document.cpp
     src/asset_browser/thumbnail.cpp
     src/engine/registry.cpp
     src/engine/scene.cpp
+    src/engine/schema.cpp
     src/viewport/gizmo.cpp
 )
 target_include_directories(sagelab_core PUBLIC src)
@@ -53,6 +55,8 @@ target_link_libraries(sagelab_core PUBLIC json-c::json-c OpenSSL::Crypto LibArch
 add_library(sagelab_sage_backend STATIC
     src/backends/sage/sage_backend.cpp
     src/backends/sage/sage_scene.cpp
+    src/backends/sage/sage_schema.cpp
+    src/backends/sage/schema_ini.cpp
     src/backends/sage/sdk_header.cpp
     src/build/build.cpp
 )
@@ -64,6 +68,7 @@ add_executable(sage-lab
     src/ui/nodo.cpp
     src/viewport/scene_view.cpp
     src/viewport/scene_panels.cpp
+    src/inspector/property_grid.cpp
 )
 if(APPLE)
     set_target_properties(sage-lab PROPERTIES

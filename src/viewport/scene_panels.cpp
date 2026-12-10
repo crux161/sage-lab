@@ -4,6 +4,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -164,7 +165,44 @@ bool ScenePanels::outliner(SceneDocument& doc, const nodo::Fonts& fonts, Request
     pendingReparent_.reset(); pendingRename_.reset();
     return clicked;
 }
-void ScenePanels::inspector(SceneDocument& doc, const nodo::Fonts& fonts, Requests& r, std::string& status) {
+std::vector<std::string> ScenePanels::componentPanels(SceneDocument& doc, Guid g, const nodo::Fonts& fonts, std::string& status,
+                                                      const SchemaRuntime& schemas) {
+    std::vector<std::string> drawn;
+    for (const auto& type : doc.world().componentTypes()) {
+        const auto bytes = doc.world().component(g, type);
+        if (!bytes) continue;
+        const SchemaStruct* layout = nullptr;
+        Record record;
+        try { layout = &schemas.type(type); record = decode(*layout, *bytes); }
+        catch (const std::exception& e) { status = e.what(); continue; }
+        drawn.push_back(type);
+        nodo::rule();
+        std::string title = layout->label();
+        for (auto& c : title) c = char(std::toupper(static_cast<unsigned char>(c)));
+        nodo::eyebrow(fonts, (title + (layout->category.empty() ? "" : "  ·  " + layout->category)).c_str());
+        if (!layout->tooltip.empty() && layout->tooltip != layout->name && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+            ImGui::SetTooltip("%s", layout->tooltip.c_str());
+        PropertyGrid::Options options;
+        options.id = type.c_str();
+        auto change = components_.draw(*layout, record, [&](size_t i, const Value& v) { return schemas.check(layout->fields[i], v); }, fonts, options);
+        if (!change) continue;
+        try {
+            Record next = record;
+            next[change->field] = change->after;
+            auto after = *bytes;
+            encode(*layout, next, after);
+            if (!change->done) { doc.previewComponent(g, type, after); continue; }
+            Record prior = record;
+            prior[change->field] = change->before;
+            auto before = *bytes;
+            encode(*layout, prior, before);
+            if (before != after) doc.execute(componentCommand(g, type, before, after, "Edit " + layout->fields[change->field].label()));
+            else doc.previewComponent(g, type, after);
+        } catch (const std::exception& e) { status = e.what(); }
+    }
+    return drawn;
+}
+void ScenePanels::inspector(SceneDocument& doc, const nodo::Fonts& fonts, Requests& r, std::string& status, const SchemaRuntime* schemas) {
     const Guid g = doc.selection();
     const auto& world = doc.world();
     if (g.null() || !world.exists(g)) {
@@ -230,7 +268,11 @@ void ScenePanels::inspector(SceneDocument& doc, const nodo::Fonts& fonts, Reques
     ImGui::SameLine();
     if (ImGui::Button("Frame in view")) r.frame = true;
 
-    if (auto body = world.physics(g)) {
+    std::vector<std::string> generated;
+    if (schemas) generated = componentPanels(doc, g, fonts, status, *schemas);
+    const bool reflectedPhysics = std::find(generated.begin(), generated.end(), "SagePhysicsBody") != generated.end();
+    const bool reflectedAudio = std::find(generated.begin(), generated.end(), "SageAudioTrigger") != generated.end();
+    if (auto body = world.physics(g); body && !reflectedPhysics) {
         nodo::rule();
         nodo::eyebrow(fonts, "COLLIDER");
         const auto& d = body->dimensions;
@@ -240,14 +282,15 @@ void ScenePanels::inspector(SceneDocument& doc, const nodo::Fonts& fonts, Reques
         std::string kind = body->flags & PhysicsBody::Static ? "Static" : body->flags & PhysicsBody::Kinematic ? "Kinematic" : "Dynamic";
         if (body->flags & PhysicsBody::Trigger) kind += " trigger";
         nodo::muted((kind + " · mass " + std::to_string(body->mass).substr(0, 6) + " kg").c_str());
-        nodo::muted("Collider properties are read-only in this version; dimensions do not inherit scale.");
+        nodo::muted("Collider properties need an SDK with reflected component schemas to edit.");
     }
     const auto state = world.capture(g);
-    if (state.render || state.audio || !state.assets.empty() || !state.tags.empty()) {
+    const bool audioSummary = state.audio && !reflectedAudio;
+    if (state.render || audioSummary || !state.assets.empty() || !state.tags.empty()) {
         nodo::rule();
         nodo::eyebrow(fonts, "COMPONENTS");
         if (state.render) ImGui::Text("Render binding · shader %u · material %u", state.render->shader, state.render->material);
-        if (state.audio) ImGui::Text("Audio trigger · event %u · gain %.2f", state.audio->event, double(state.audio->gain));
+        if (audioSummary) ImGui::Text("Audio trigger · event %u · gain %.2f", state.audio->event, double(state.audio->gain));
         for (const auto& ref : state.assets) {
             ImGui::TextUnformatted((std::string(assetKindName(ref.kind)) + " asset · slot " + std::to_string(ref.slot)).c_str());
             nodo::mono(fonts, formatGuid(ref.guid).c_str());

@@ -8,7 +8,9 @@
 #include <optional>
 #include "backends/sage/sage_backend.hpp"
 #include "backends/sage/sage_scene.hpp"
+#include "backends/sage/sage_schema.hpp"
 #include "project/scene_document.hpp"
+#include "project/schema_document.hpp"
 #include "viewport/scene_panels.hpp"
 #include "viewport/scene_view.hpp"
 #include "ui/nodo.hpp"
@@ -32,6 +34,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <type_traits>
 
@@ -139,7 +142,7 @@ class Editor {
     std::atomic<bool> cancelBuild_{false};
     std::optional<BuildReport> lastBuild_;
     std::string selectedAsset_, projectFolder_, removeAsset_;
-    bool newProject_ = false, focusAssets_ = false, focusViewport_ = false;
+    bool newProject_ = false, focusAssets_ = false, focusViewport_ = false, focusInspector_ = false;
     char projectName_[129] = "My game";
     ImGuiTextFilter assetFilter_;
     std::vector<std::string> buildLog_;
@@ -172,8 +175,17 @@ class Editor {
     bool inspectEntity_ = false, newScene_ = false, savePrompt_ = false, quit_ = false;
     char sceneName_[65] = "Main";
     std::function<void()> afterSave_;
+    // E3 reflected schemas: project schema assets open as documents in the
+    // Inspector; Undo, Redo and Save act on the document the Inspector shows.
+    std::unique_ptr<SchemaRuntime> schemaRuntime_;
+    std::string schemaRuntimeError_, inspectedSchema_;
+    std::map<std::string, std::unique_ptr<SchemaDocument>> schemaDocs_;
+    std::map<std::string, std::string> schemaErrors_;
+    std::set<std::string> staleSchemas_;
+    PropertyGrid schemaGrid_;
+    bool guardAll_ = false;
     fs::path initialProject_, screenshotPath_;
-    std::string initialScene_;
+    std::string initialScene_, initialAsset_, initialEntity_;
     int windowWidth_ = 1440, windowHeight_ = 900;
 #ifdef SAGELAB_IMGUI_HAS_VULKAN
     std::array<ViewportImage, 2> images_{};
@@ -194,6 +206,7 @@ class Editor {
     bool busy() const { return import_.valid() || projectTask_.valid() || buildTask_.valid() || dialog_->pending; }
     void reload() {
         registryErrors_.clear(); sdks_ = registry_.sdks(&registryErrors_); toolchains_ = registry_.toolchains();
+        schemaRuntimeError_.clear();
     }
     void closeWindow() {
         if (backend_) backend_->waitIdle();
@@ -259,7 +272,7 @@ class Editor {
     }
     void openProject(const fs::path& path) {
         auto p = Project::open(path);
-        closeScene(); sceneRuntime_.reset();
+        closeScene(); sceneRuntime_.reset(); closeSchemas();
         for (auto& entry : thumbs_) destroyThumbGpu(entry.second);
         thumbs_.clear();
         project_ = std::move(p); selectedAsset_.clear(); lastBuild_.reset(); buildLog_.clear();
@@ -289,7 +302,7 @@ class Editor {
         buildTask_=std::async(std::launch::async,[this, project=*project_, sdk=*sdk, compiler]{return buildProject(project,sdk,compiler,cancelBuild_);});
     }
     void closeProject() {
-        closeScene(); sceneRuntime_.reset();
+        closeScene(); sceneRuntime_.reset(); closeSchemas();
         for (auto& entry : thumbs_) destroyThumbGpu(entry.second);
         thumbs_.clear();
         project_.reset(); selectedAsset_.clear(); lastBuild_.reset(); buildLog_.clear();
@@ -337,21 +350,179 @@ class Editor {
         try { scene_->save(); status_ = "Saved " + scene_->name(); return true; }
         catch (const std::exception& e) { status_ = "Could not save " + scene_->name() + ": " + e.what(); return false; }
     }
-    // Runs `action` now, or once the user saves or discards unsaved scene edits.
-    void guard(std::function<void()> action) {
-        if (scene_ && scene_->dirty()) { afterSave_ = std::move(action); savePrompt_ = true; return; }
+    // Runs `action` now, or once the user saves or discards unsaved edits: the
+    // scene's, and with `everything` (leaving the project) every schema's too.
+    void guard(std::function<void()> action, bool everything = false) {
+        if ((scene_ && scene_->dirty()) || (everything && !dirtySchemas().empty())) {
+            afterSave_ = std::move(action); guardAll_ = everything; savePrompt_ = true; return;
+        }
         action();
     }
     bool sceneEditable() const { return scene_ && !sceneView_.dragging() && !ImGui::IsAnyItemActive(); }
     void undo() {
+        if (auto* d = activeSchema()) {
+            if (ImGui::IsAnyItemActive()) return;
+            const auto name = d->undoName();
+            if (d->undo()) { status_ = "Undid " + name; schemaGrid_.reset(); }
+            return;
+        }
         if (!sceneEditable()) return;
         try { const auto name = scene_->journal().undoName(); if (scene_->undo()) status_ = "Undid " + name; }
         catch (const std::exception& e) { status_ = e.what(); }
     }
     void redo() {
+        if (auto* d = activeSchema()) {
+            if (ImGui::IsAnyItemActive()) return;
+            const auto name = d->redoName();
+            if (d->redo()) { status_ = "Redid " + name; schemaGrid_.reset(); }
+            return;
+        }
         if (!sceneEditable()) return;
         try { const auto name = scene_->journal().redoName(); if (scene_->redo()) status_ = "Redid " + name; }
         catch (const std::exception& e) { status_ = e.what(); }
+    }
+    SchemaRuntime* schemas() {
+        if (!project_) return nullptr;
+        if (schemaRuntime_ && schemaRuntime_->sdkId() == project_->sdkId) return schemaRuntime_.get();
+        if (!schemaRuntimeError_.empty()) return nullptr; // retried after an SDK import or "Try again"
+        try {
+            auto sdk = std::find_if(sdks_.begin(), sdks_.end(), [&](const auto& x) { return x.id == project_->sdkId; });
+            if (sdk == sdks_.end()) throw std::runtime_error("Schemas need this project's pinned SDK (" + project_->sdkId + "); import it in Preferences.");
+            schemaRuntime_ = loadSageSchemas(*sdk);
+        } catch (const std::exception& e) { schemaRuntimeError_ = e.what(); return nullptr; }
+        return schemaRuntime_.get();
+    }
+    const ProjectAsset* findAsset(const std::string& id) const {
+        if (project_) for (const auto& a : project_->assets) if (a.id == id) return &a;
+        return nullptr;
+    }
+    // Opens (compiles) a schema asset on first use; a failure is kept until retried.
+    SchemaDocument* schemaDocument(const ProjectAsset& a) {
+        if (a.kind != "schema") return nullptr;
+        if (auto it = schemaDocs_.find(a.id); it != schemaDocs_.end()) return it->second.get();
+        if (schemaErrors_.count(a.id)) return nullptr;
+        auto* runtime = schemas();
+        if (!runtime) return nullptr;
+        try {
+            auto doc = std::make_unique<SchemaDocument>(*runtime, a.id, a.name, project_->sourcePath(a));
+            return schemaDocs_.emplace(a.id, std::move(doc)).first->second.get();
+        } catch (const std::exception& e) { schemaErrors_[a.id] = e.what(); return nullptr; }
+    }
+    // The schema document the Inspector shows, if any.
+    SchemaDocument* activeSchema() {
+        if (inspectEntity_ && scene_) return nullptr;
+        const auto* a = findAsset(selectedAsset_);
+        if (!a || a->kind != "schema") return nullptr;
+        auto it = schemaDocs_.find(a->id);
+        return it == schemaDocs_.end() ? nullptr : it->second.get();
+    }
+    std::vector<SchemaDocument*> dirtySchemas() {
+        std::vector<SchemaDocument*> out;
+        for (auto& [_, d] : schemaDocs_) if (d->dirty()) out.push_back(d.get());
+        return out;
+    }
+    void closeSchemas() {
+        schemaDocs_.clear(); schemaErrors_.clear(); staleSchemas_.clear(); schemaGrid_.reset();
+        schemaRuntime_.reset(); schemaRuntimeError_.clear(); inspectedSchema_.clear();
+    }
+    bool saveSchema(SchemaDocument& d) {
+        try { d.save(); staleSchemas_.erase(d.assetId()); status_ = "Saved " + d.name() + " · SAGE recompiled it to the edited values"; return true; }
+        catch (const std::exception& e) { status_ = "Could not save " + d.name() + ": " + e.what(); return false; }
+    }
+    bool saveAll() {
+        bool ok = true;
+        if (scene_ && scene_->dirty()) ok = saveScene() && ok;
+        for (auto* d : dirtySchemas()) ok = saveSchema(*d) && ok;
+        return ok;
+    }
+    void saveActive() {
+        if (auto* d = activeSchema()) { if (!ImGui::IsAnyItemActive() && d->dirty()) saveSchema(*d); }
+        else saveScene();
+    }
+    // Picks up edits made outside the editor: unedited documents recompile from
+    // disk; edited ones keep their edits and are marked stale (saving is refused).
+    void refreshSchema(const std::string& id) {
+        schemaErrors_.erase(id);
+        auto it = schemaDocs_.find(id);
+        if (it == schemaDocs_.end()) return;
+        auto& d = *it->second;
+        if (!d.changedOnDisk()) { staleSchemas_.erase(id); return; }
+        if (d.dirty()) { staleSchemas_.insert(id); return; }
+        try { d.reload(); staleSchemas_.erase(id); status_ = "Reloaded " + d.name() + ": it changed on disk"; }
+        catch (const std::exception& e) { schemaErrors_[id] = e.what(); schemaDocs_.erase(it); }
+        schemaGrid_.reset();
+    }
+    void refreshSchemas() {
+        std::vector<std::string> ids;
+        for (const auto& [id, _] : schemaDocs_) ids.push_back(id);
+        for (const auto& [id, _] : schemaErrors_) ids.push_back(id);
+        for (const auto& id : ids) refreshSchema(id);
+    }
+    void schemaInspector(const ProjectAsset& a) {
+        if (inspectedSchema_ != a.id) { inspectedSchema_ = a.id; schemaGrid_.reset(); refreshSchema(a.id); }
+        auto* d = schemaDocument(a);
+        std::string title = fs::path(a.name).stem().string();
+        for (auto& c : title) c = char(std::toupper(static_cast<unsigned char>(c)));
+        nodo::eyebrow(fonts_, ("SCHEMA / " + title + (d && d->dirty() ? "  ·  UNSAVED" : "")).c_str()); nodo::rule();
+        if (!d) {
+            auto it = schemaErrors_.find(a.id);
+            const std::string why = it != schemaErrors_.end() ? it->second
+                : !schemaRuntimeError_.empty() ? schemaRuntimeError_ : "Open this project with its pinned SDK installed to edit schemas.";
+            ImGui::PushTextWrapPos(0); ImGui::TextColored(nodo::color::warning, "%s  %s", icon::WarningCircle, why.c_str()); ImGui::PopTextWrapPos();
+            nodo::muted(a.source.c_str());
+            if (nodo::button(icon::ArrowCounterClockwise, "Try again", "Recompile the schema source with SAGE")) { schemaErrors_.erase(a.id); schemaRuntimeError_.clear(); }
+            return;
+        }
+        ImGui::BeginDisabled(!d->dirty() || staleSchemas_.count(a.id));
+        if (nodo::button(icon::FloppyDisk, "Save", "Write the edited values into the source file; SAGE recompiles it to verify (Cmd+S)", true)) saveSchema(*d);
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!d->canUndo());
+        if (nodo::tool(icon::ArrowUUpLeft, false, d->canUndo() ? ("Undo " + d->undoName() + " (Cmd+Z)").c_str() : "Nothing to undo")) undo();
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!d->canRedo());
+        if (nodo::tool(icon::ArrowUUpRight, false, d->canRedo() ? ("Redo " + d->redoName() + " (Cmd+Shift+Z)").c_str() : "Nothing to redo")) redo();
+        ImGui::EndDisabled();
+        ImGui::TextUnformatted(a.name.c_str());
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", a.source.c_str());
+        ImGui::SameLine(); nodo::muted(d->dirty() ? "·  unsaved" : "·  saved");
+        if (staleSchemas_.count(a.id)) {
+            ImGui::PushTextWrapPos(0);
+            ImGui::TextColored(nodo::color::warning, "%s  %s changed on disk. Reload it to save again; your edits here will be discarded.", icon::WarningCircle, a.name.c_str());
+            ImGui::PopTextWrapPos();
+            if (ImGui::Button("Reload from disk")) {
+                try { d->reload(); staleSchemas_.erase(a.id); schemaGrid_.reset(); status_ = "Reloaded " + d->name(); }
+                catch (const std::exception& e) { status_ = e.what(); }
+            }
+        }
+        for (const auto& warning : d->schema().diagnostics) {
+            ImGui::PushTextWrapPos(0); ImGui::TextColored(nodo::color::warning, "%s  %s", icon::WarningCircle, warning.c_str()); ImGui::PopTextWrapPos();
+        }
+        for (size_t s = 0; s < d->schema().structs.size(); ++s) {
+            const auto& st = d->schema().structs[s];
+            std::string heading = st.label();
+            for (auto& c : heading) c = char(std::toupper(static_cast<unsigned char>(c)));
+            nodo::rule();
+            nodo::eyebrow(fonts_, (heading + "  ·  " + std::to_string(st.fields.size()) + (st.fields.size() == 1 ? " FIELD" : " FIELDS")).c_str());
+            if (!st.tooltip.empty() && st.tooltip != st.name && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", st.tooltip.c_str());
+            if (st.records.empty()) { nodo::muted("This struct holds no data."); continue; }
+            for (size_t r = 0; r < st.records.size(); ++r) {
+                const std::string id = std::to_string(s) + "/" + std::to_string(r);
+                PropertyGrid::Options options;
+                options.id = id.c_str();
+                options.baseline = &d->saved().structs[s].records[r];
+                options.defaults = false; // an INI's compiled defaults are its own saved values
+                auto change = schemaGrid_.draw(st, st.records[r], [&](size_t f, const Value& v) { return d->check({s, r, f}, v); }, fonts_, options);
+                if (!change) continue;
+                try {
+                    if (change->done) d->commit({s, r, change->field}, change->before, change->after);
+                    else d->preview({s, r, change->field}, change->after);
+                } catch (const std::exception& e) { status_ = e.what(); }
+            }
+        }
+        nodo::rule();
+        nodo::muted("Saving rewrites only the edited values in the source; comments and annotations stay as they are.");
     }
     void runSceneCommand(const std::function<std::unique_ptr<Command>()>& make) {
         if (!sceneEditable()) return;
@@ -575,7 +746,7 @@ class Editor {
                 auto path=std::move(dialog_->path); dialog_->path.clear();
                 try {
                     if(dialog_->kind==3) { projectFolder_=path; newProject_=true; }
-                    else if(dialog_->kind==4) guard([this,path]{ try { openProject(path); } catch(const std::exception& e) { status_=e.what(); } });
+                    else if(dialog_->kind==4) guard([this,path]{ try { openProject(path); } catch(const std::exception& e) { status_=e.what(); } }, true);
                     else if(dialog_->kind==5 && project_) {
                         status_="Importing source files…";
                         projectTask_=std::async(std::launch::async,[project=*project_,path]() mutable {project.importAsset(path);return project;});
@@ -596,6 +767,7 @@ class Editor {
             try { lastBuild_=buildTask_.get(); buildLog_=lastBuild_->diagnostics;
                 status_="Build complete · " + std::to_string(lastBuild_->rebuilt) + " rebuilt · " + std::to_string(lastBuild_->cached) + " cached";
                 if (scene_ && scene_->dirty()) status_ += " · unsaved edits to " + scene_->name() + " were not built";
+                for (auto* d : dirtySchemas()) status_ += " · unsaved edits to " + d->name() + " were not built";
             } catch(const std::exception& e) { status_=e.what(); buildLog_.push_back(status_); }
         }
         // Screenshot runs read back the SDL renderer, so they keep the SDK-free workspace.
@@ -623,7 +795,7 @@ class Editor {
         ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.26f, &right, &center);
         ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.24f, &bottom, &center);
         ImGuiID preview, inspector;
-        ImGui::DockBuilderSplitNode(right, ImGuiDir_Down, 0.42f, &preview, &inspector);
+        ImGui::DockBuilderSplitNode(right, ImGuiDir_Down, 0.3f, &preview, &inspector);
         ImGui::DockBuilderDockWindow(pane::scene.c_str(), left); ImGui::DockBuilderDockWindow(pane::viewport.c_str(), center);
         ImGui::DockBuilderDockWindow(pane::inspector.c_str(), inspector); ImGui::DockBuilderDockWindow(pane::preview.c_str(), preview);
         ImGui::DockBuilderDockWindow(pane::activity.c_str(), bottom); ImGui::DockBuilderDockWindow(pane::assets.c_str(), bottom);
@@ -781,21 +953,33 @@ class Editor {
                 ImGui::Separator();
                 if(ImGui::MenuItem("New scene…", nullptr, false, project_.has_value())) newScene_ = true;
                 ImGui::EndDisabled();
-                if(ImGui::MenuItem("Save scene", "Cmd+S", false, scene_ && scene_->dirty() && !sceneView_.dragging())) saveScene();
+                {
+                    auto* active = activeSchema();
+                    if (active) {
+                        if(ImGui::MenuItem(("Save " + active->name()).c_str(), "Cmd+S", false, active->dirty() && !staleSchemas_.count(active->assetId()))) saveSchema(*active);
+                        if(ImGui::MenuItem("Save scene", nullptr, false, scene_ && scene_->dirty() && !sceneView_.dragging())) saveScene();
+                    } else if(ImGui::MenuItem("Save scene", "Cmd+S", false, scene_ && scene_->dirty() && !sceneView_.dragging())) saveScene();
+                    if(ImGui::MenuItem("Save all", nullptr, false, (scene_ && scene_->dirty()) || !dirtySchemas().empty())) saveAll();
+                }
                 if(ImGui::MenuItem("Close scene", nullptr, false, scene_ != nullptr)) guard([this] { closeScene(); status_ = "Scene closed."; });
                 ImGui::Separator();
                 ImGui::BeginDisabled(busy());
-                if(ImGui::MenuItem("Close project", nullptr, false, project_.has_value())) guard([this] { closeProject(); });
+                if(ImGui::MenuItem("Close project", nullptr, false, project_.has_value())) guard([this] { closeProject(); }, true);
                 ImGui::EndDisabled(); ImGui::Separator();
                 if (ImGui::MenuItem("Preferences…", "Cmd+,")) showPreferences();
                 ImGui::EndMenu();
             }
             if (ImGui::BeginMenu("Edit")) {
                 const bool editable = scene_ && !sceneView_.dragging();
-                const std::string undoLabel = scene_ && scene_->journal().canUndo() ? "Undo " + scene_->journal().undoName() : "Undo";
-                const std::string redoLabel = scene_ && scene_->journal().canRedo() ? "Redo " + scene_->journal().redoName() : "Redo";
-                if (ImGui::MenuItem(undoLabel.c_str(), "Cmd+Z", false, editable && scene_->journal().canUndo())) undo();
-                if (ImGui::MenuItem(redoLabel.c_str(), "Cmd+Shift+Z", false, editable && scene_->journal().canRedo())) redo();
+                if (auto* d = activeSchema()) {
+                    if (ImGui::MenuItem(d->canUndo() ? ("Undo " + d->undoName()).c_str() : "Undo", "Cmd+Z", false, d->canUndo())) undo();
+                    if (ImGui::MenuItem(d->canRedo() ? ("Redo " + d->redoName()).c_str() : "Redo", "Cmd+Shift+Z", false, d->canRedo())) redo();
+                } else {
+                    const std::string undoLabel = scene_ && scene_->journal().canUndo() ? "Undo " + scene_->journal().undoName() : "Undo";
+                    const std::string redoLabel = scene_ && scene_->journal().canRedo() ? "Redo " + scene_->journal().redoName() : "Redo";
+                    if (ImGui::MenuItem(undoLabel.c_str(), "Cmd+Z", false, editable && scene_->journal().canUndo())) undo();
+                    if (ImGui::MenuItem(redoLabel.c_str(), "Cmd+Shift+Z", false, editable && scene_->journal().canRedo())) redo();
+                }
                 ImGui::Separator();
                 if (ImGui::BeginMenu("Add entity", editable)) {
                     const Guid parent = scene_ ? scene_->selection() : Guid{};
@@ -881,6 +1065,11 @@ class Editor {
                     icon::TreeStructure, scene_->name().c_str(), scene_->dirty() ? " (unsaved)" : "",
                     scene_->journal().undoDepth(), scene_->journal().redoDepth());
             }
+            if (auto* d = activeSchema()) {
+                ImGui::SameLine(0, 24);
+                ImGui::TextColored(d->dirty() ? nodo::color::accent : nodo::color::muted, "%s  %s%s  ·  %zu undo  ·  %zu redo",
+                    icon::FileCode, d->name().c_str(), d->dirty() ? " (unsaved)" : "", d->undoDepth(), d->redoDepth());
+            }
             ImGui::SameLine(ImGui::GetWindowWidth() - 205); ImGui::TextColored(nodo::color::muted, "powered by SAGE·Lab");
         }
         ImGui::End();
@@ -923,13 +1112,20 @@ class Editor {
                     commands.push_back({"Close project",icon::X,16});
                     commands.push_back({"New scene…",icon::TreeStructure,17});
                     for (const auto& a : project_->assets) if (a.kind == "scene") commands.push_back({"Open scene: " + sceneTitle(a), icon::TreeStructure, 18, a.id});
+                    for (const auto& a : project_->assets) if (a.kind == "schema") commands.push_back({"Edit schema: " + sceneTitle(a), icon::FileCode, 31, a.id});
                 }
             }
+            if (auto* d = activeSchema()) {
+                if (d->dirty()) commands.push_back({"Save " + d->name(),icon::FloppyDisk,32});
+                if (d->canUndo()) commands.push_back({"Undo " + d->undoName(),icon::ArrowUUpLeft,21});
+                if (d->canRedo()) commands.push_back({"Redo " + d->redoName(),icon::ArrowUUpRight,22});
+            }
+            if ((scene_ && scene_->dirty()) || !dirtySchemas().empty()) commands.push_back({"Save all",icon::FloppyDisk,33});
             if (scene_) {
                 commands.push_back({"Save scene",icon::FloppyDisk,19});
                 commands.push_back({"Close scene",icon::X,20});
-                if (scene_->journal().canUndo()) commands.push_back({"Undo " + scene_->journal().undoName(),icon::ArrowUUpLeft,21});
-                if (scene_->journal().canRedo()) commands.push_back({"Redo " + scene_->journal().redoName(),icon::ArrowUUpRight,22});
+                if (!activeSchema() && scene_->journal().canUndo()) commands.push_back({"Undo " + scene_->journal().undoName(),icon::ArrowUUpLeft,21});
+                if (!activeSchema() && scene_->journal().canRedo()) commands.push_back({"Redo " + scene_->journal().redoName(),icon::ArrowUUpRight,22});
                 commands.push_back({"Frame all entities",icon::FrameCorners,23});
                 commands.push_back({"Move tool",icon::ArrowsOutCardinal,24});
                 commands.push_back({"Rotate tool",icon::ArrowClockwise,25});
@@ -956,7 +1152,7 @@ class Editor {
                     else if (command.action == 13) requestDialog(4);
                     else if (command.action == 14) requestDialog(5);
                     else if (command.action == 15) buildProjectAssets();
-                    else if (command.action == 16) guard([this] { closeProject(); });
+                    else if (command.action == 16) guard([this] { closeProject(); }, true);
                     else if (command.action == 17) newScene_ = true;
                     else if (command.action == 18) {
                         for (const auto& a : project_->assets) if (a.id == command.asset) {
@@ -974,6 +1170,9 @@ class Editor {
                     else if (command.action == 28) addEntity(NewEntity::Empty, {});
                     else if (command.action == 29) addEntity(NewEntity::Box, {});
                     else if (command.action == 30) deleteSelection();
+                    else if (command.action == 31) { selectedAsset_ = command.asset; inspectEntity_ = false; focusInspector_ = true; }
+                    else if (command.action == 32) saveActive();
+                    else if (command.action == 33) saveAll();
                     else {
                         const char* panels[] = {pane::viewport.c_str(), pane::scene.c_str(), pane::inspector.c_str(), pane::assets.c_str(), pane::activity.c_str()};
                         ImGui::SetWindowFocus(panels[command.action - 3]);
@@ -1024,6 +1223,9 @@ class Editor {
         if (focusViewport_ && ImGui::FindWindowByName(pane::viewport.c_str())) {
             ImGui::SetWindowFocus(pane::viewport.c_str()); focusViewport_ = false;
         }
+        if (focusInspector_ && ImGui::FindWindowByName(pane::inspector.c_str())) {
+            ImGui::SetWindowFocus(pane::inspector.c_str()); focusInspector_ = false;
+        }
         ScenePanels::Requests requests;
         ImGui::Begin(pane::scene.c_str());
         if (scene_) {
@@ -1046,7 +1248,9 @@ class Editor {
         ImGui::Begin(pane::inspector.c_str());
         if (scene_ && inspectEntity_) {
             nodo::eyebrow(fonts_, "ENTITY"); nodo::rule();
-            scenePanels_.inspector(*scene_, fonts_, requests, status_);
+            scenePanels_.inspector(*scene_, fonts_, requests, status_, schemas());
+        } else if (selected && selected->kind == "schema") {
+            schemaInspector(*selected);
         } else {
         nodo::eyebrow(fonts_, "SELECTION"); nodo::rule();
         if(selected) {
@@ -1132,12 +1336,14 @@ class Editor {
                     ImGui::TableNextColumn();
                     if(ImGui::Selectable(a.name.c_str(),selectedAsset_==a.id,ImGuiSelectableFlags_SpanAllColumns|ImGuiSelectableFlags_AllowDoubleClick)) {
                         selectedAsset_=a.id; inspectEntity_=false;
+                        if(a.kind=="schema" && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) focusInspector_=true;
                         if(a.kind=="scene" && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                             auto asset=a;
                             guard([this,asset]{ try { openScene(asset); } catch(const std::exception& e) { status_=e.what(); } });
                         }
                     }
-                    ImGui::TableNextColumn(); ImGui::TextUnformatted(scene_ && scene_->assetId()==a.id ? "scene · open" : a.kind.c_str()); ImGui::TableNextColumn(); ImGui::TextUnformatted(a.source.c_str()); ImGui::PopID();
+                    ImGui::TableNextColumn(); auto doc=schemaDocs_.find(a.id);
+                    ImGui::TextUnformatted(scene_ && scene_->assetId()==a.id ? "scene · open" : doc!=schemaDocs_.end() && doc->second->dirty() ? "schema · edited" : a.kind.c_str()); ImGui::TableNextColumn(); ImGui::TextUnformatted(a.source.c_str()); ImGui::PopID();
                 }
                 ImGui::EndTable();
             }
@@ -1162,7 +1368,7 @@ class Editor {
                 try {
                     auto p=Project::create(fs::path(projectFolder_)/"project.sagelab",projectName_,registry_.selected("engine"),registry_.selected("toolchain"));
                     const auto manifest=p.manifest; ImGui::CloseCurrentPopup();
-                    guard([this,manifest]{ try { openProject(manifest); } catch(const std::exception& e) { status_=e.what(); } });
+                    guard([this,manifest]{ try { openProject(manifest); } catch(const std::exception& e) { status_=e.what(); } }, true);
                 } catch(const std::exception& e) {status_=e.what();}
             }
             ImGui::SameLine(); if(ImGui::Button("Cancel"))ImGui::CloseCurrentPopup();
@@ -1180,13 +1386,16 @@ class Editor {
             ImGui::SameLine(); if(ImGui::Button("Cancel"))ImGui::CloseCurrentPopup();
             ImGui::EndPopup();
         }
-        if(savePrompt_){ImGui::OpenPopup("Unsaved scene");savePrompt_=false;}
-        if(ImGui::BeginPopupModal("Unsaved scene",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
-            nodo::heading(fonts_,"Save changes to this scene?");
-            ImGui::TextUnformatted(scene_?scene_->name().c_str():"");
+        if(savePrompt_){ImGui::OpenPopup("Unsaved changes");savePrompt_=false;}
+        if(ImGui::BeginPopupModal("Unsaved changes",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
+            std::vector<std::string> names;
+            if(scene_ && scene_->dirty()) names.push_back(std::string(icon::TreeStructure) + "  " + scene_->name());
+            if(guardAll_) for(auto* d:dirtySchemas()) names.push_back(std::string(icon::FileCode) + "  " + d->name());
+            nodo::heading(fonts_,names.size()>1?"Save your changes?":"Save changes to this document?");
+            for(const auto& n:names) ImGui::TextUnformatted(n.c_str());
             nodo::muted("Edits that are not saved will be lost.");
             auto finish=[&](bool proceed){ auto action=std::move(afterSave_); afterSave_=nullptr; ImGui::CloseCurrentPopup(); if(proceed && action) action(); };
-            if(nodo::button(icon::FloppyDisk,"Save",nullptr,true)) finish(saveScene());
+            if(nodo::button(icon::FloppyDisk,names.size()>1?"Save all":"Save",nullptr,true)) finish(guardAll_ ? saveAll() : saveScene());
             ImGui::SameLine(); if(ImGui::Button("Don't save")) finish(true);
             ImGui::SameLine(); if(ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) finish(false);
             ImGui::EndPopup();
@@ -1226,9 +1435,11 @@ class Editor {
     }
 
 public:
-    Editor(Registry& registry, bool preferences, fs::path initialProject, std::string initialScene, fs::path screenshot, int width, int height)
+    Editor(Registry& registry, bool preferences, fs::path initialProject, std::string initialScene, fs::path screenshot, int width, int height,
+           std::string initialAsset, std::string initialEntity)
         : registry_(registry), preferences_(preferences), preferencesFocus_(preferences),
           initialProject_(std::move(initialProject)), screenshotPath_(std::move(screenshot)), initialScene_(std::move(initialScene)),
+          initialAsset_(std::move(initialAsset)), initialEntity_(std::move(initialEntity)),
           windowWidth_(width), windowHeight_(height) {
         std::strncpy(hostTarget_, hostTriple().c_str(), sizeof(hostTarget_) - 1);
     }
@@ -1262,6 +1473,24 @@ public:
             if (asset == project_->assets.end()) throw std::runtime_error("Project " + project_->name + " has no scene named " + initialScene_);
             openScene(*asset);
         }
+        if (!initialEntity_.empty()) {
+            if (!scene_) throw std::runtime_error("--entity needs an open scene; pass --scene too");
+            const auto entities = scene_->world().entities();
+            auto found = std::find_if(entities.begin(), entities.end(), [&](Guid g) { return scene_->world().label(g) == initialEntity_; });
+            if (found == entities.end()) throw std::runtime_error("Scene " + scene_->name() + " has no entity labelled " + initialEntity_);
+            scene_->select(*found); inspectEntity_ = true; focusInspector_ = true;
+        }
+        if (!initialAsset_.empty()) {
+            if (!project_) throw std::runtime_error("--asset needs a project; pass --project too");
+            auto asset = std::find_if(project_->assets.begin(), project_->assets.end(),
+                [&](const ProjectAsset& a) { return sceneTitle(a) == initialAsset_ || a.name == initialAsset_ || a.id == initialAsset_; });
+            if (asset == project_->assets.end()) throw std::runtime_error("Project " + project_->name + " has no asset named " + initialAsset_);
+            selectedAsset_ = asset->id; inspectEntity_ = false; focusInspector_ = true;
+            if (asset->kind == "schema" && !schemaDocument(*asset)) {
+                auto why = schemaErrors_.count(asset->id) ? schemaErrors_[asset->id] : schemaRuntimeError_;
+                throw std::runtime_error("Cannot open " + asset->name + ": " + why);
+            }
+        }
         quit_ = false;
         while (!quit_ && (!frameLimit || rendered_ < unsigned(frameLimit))) {
             poll();
@@ -1271,7 +1500,8 @@ public:
             while (SDL_PollEvent(&event)) {
                 ImGui_ImplSDL3_ProcessEvent(&event);
                 if (event.type == SDL_EVENT_QUIT || (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window_)))
-                    guard([this] { quit_ = true; });
+                    guard([this] { quit_ = true; }, true);
+                if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) refreshSchemas();
                 const bool command = event.type==SDL_EVENT_KEY_DOWN && (event.key.mod & (SDL_KMOD_GUI|SDL_KMOD_CTRL)) && !ImGui::GetIO().WantTextInput;
                 if(command && !event.key.repeat && !busy()) {
                     if(event.key.key==SDLK_N)requestDialog(3);
@@ -1279,11 +1509,11 @@ public:
                     if(event.key.key==SDLK_B)buildProjectAssets();
                 }
                 // Undo and redo repeat while held, like other editors; neither waits on background work.
-                if(command && scene_ && !ImGui::GetTopMostPopupModal()) {
+                if(command && (scene_ || activeSchema()) && !ImGui::GetTopMostPopupModal()) {
                     const bool shift = event.key.mod & SDL_KMOD_SHIFT;
                     if(event.key.key==SDLK_Z) { if(shift) redo(); else undo(); }
                     if(event.key.key==SDLK_Y) redo();
-                    if(event.key.key==SDLK_S && !event.key.repeat) saveScene();
+                    if(event.key.key==SDLK_S && !event.key.repeat) saveActive();
                 }
                 if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_COMMA && (event.key.mod & (SDL_KMOD_GUI | SDL_KMOD_CTRL))) showPreferences();
                 if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_K && (event.key.mod & (SDL_KMOD_GUI | SDL_KMOD_CTRL))) showCommands();
@@ -1352,6 +1582,12 @@ public:
                   << " · " << thumbnails << " asset thumbnails";
         if (scene_) std::cout << " · scene " << scene_->name() << " (" << scene_->index().nodes.size() << " entities"
                               << (scene_->dirty() ? ", unsaved" : "") << ')';
+        for (const auto& [id, d] : schemaDocs_) {
+            size_t fields = 0;
+            for (const auto& st : d->schema().structs) fields += st.fields.size();
+            std::cout << " · schema " << d->name() << " (" << d->schema().structs.size() << " structs, " << fields << " fields"
+                      << (d->dirty() ? ", unsaved" : "") << ')';
+        }
         std::cout << '\n';
         if (!screenshotPath_.empty()) std::cout << "Screenshot: " << screenshotPath_.string() << '\n';
         return 0;
@@ -1359,7 +1595,7 @@ public:
 };
 }
 int runEditor(Registry& registry, int frameLimit, bool preferences, const fs::path& project, const std::string& scene,
-              const fs::path& screenshot, int width, int height) {
-    return Editor(registry, preferences, project, scene, screenshot, width, height).run(frameLimit);
+              const fs::path& screenshot, int width, int height, const std::string& asset, const std::string& entity) {
+    return Editor(registry, preferences, project, scene, screenshot, width, height, asset, entity).run(frameLimit);
 }
 }

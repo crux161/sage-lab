@@ -90,6 +90,17 @@ public:
     }
     void setTransform(Guid g, const std::optional<Transform>& t) override { at(g); e_[g].transform = t; }
     void setLabel(Guid g, const std::string& l) override { at(g); e_[g].label = l; }
+    std::map<std::pair<Guid, std::string>, std::vector<uint8_t>> components_;
+    std::vector<std::string> componentTypes() const override { return {"Test"}; }
+    std::optional<std::vector<uint8_t>> component(Guid g, const std::string& type) const override {
+        at(g);
+        auto it = components_.find({g, type});
+        return it == components_.end() ? std::nullopt : std::optional<std::vector<uint8_t>>(it->second);
+    }
+    void setComponent(Guid g, const std::string& type, const std::optional<std::vector<uint8_t>>& bytes) override {
+        at(g);
+        if (bytes) components_[{g, type}] = *bytes; else components_.erase({g, type});
+    }
     std::optional<PickHit> pick(math::Vec3, math::Vec3, float) const override { return std::nullopt; }
     std::vector<uint8_t> serialize() const override {
         std::vector<uint8_t> out;

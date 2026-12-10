@@ -31,6 +31,7 @@ public:
     void execute(std::unique_ptr<Command>);
     void record(std::unique_ptr<Command>);
     void preview(Guid entity, const std::optional<Transform>&);
+    void previewComponent(Guid entity, const std::string& type, const std::optional<std::vector<uint8_t>>&);
     bool undo();
     bool redo();
     void save();

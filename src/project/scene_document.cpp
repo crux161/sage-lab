@@ -55,6 +55,10 @@ void SceneDocument::preview(Guid entity, const std::optional<Transform>& t) {
     world_->setTransform(entity, t);
     ++revision_;
 }
+void SceneDocument::previewComponent(Guid entity, const std::string& type, const std::optional<std::vector<uint8_t>>& bytes) {
+    world_->setComponent(entity, type, bytes);
+    ++revision_;
+}
 bool SceneDocument::undo() {
     auto target = journal_.undo(*world_);
     if (!target) return false;

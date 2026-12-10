@@ -78,6 +78,12 @@ public:
     virtual void dropHierarchyRecord(Guid) = 0;
     virtual void setTransform(Guid, const std::optional<Transform>&) = 0;
     virtual void setLabel(Guid, const std::string&) = 0;
+    // Engine components edited through the engine's reflected type schemas
+    // (SchemaRuntime::type). Bytes use the engine's own record layout for `type`;
+    // nullopt means the entity lacks the component.
+    virtual std::vector<std::string> componentTypes() const = 0;
+    virtual std::optional<std::vector<uint8_t>> component(Guid, const std::string& type) const = 0;
+    virtual void setComponent(Guid, const std::string& type, const std::optional<std::vector<uint8_t>>&) = 0;
     // Nearest hit against entity colliders, or nullopt.
     virtual std::optional<PickHit> pick(math::Vec3 origin, math::Vec3 direction, float maxDistance) const = 0;
     virtual std::vector<uint8_t> serialize() const = 0; // canonical, deterministic scene bytes

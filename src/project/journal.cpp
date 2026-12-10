@@ -28,6 +28,18 @@ public:
     std::string name() const override { return "Rename"; }
     Guid focus(bool) const override { return entity_; }
 };
+class ComponentCommand final : public Command {
+    Guid entity_;
+    std::string type_, name_;
+    std::optional<std::vector<uint8_t>> before_, after_;
+public:
+    ComponentCommand(Guid e, std::string type, std::optional<std::vector<uint8_t>> b, std::optional<std::vector<uint8_t>> a, std::string name)
+        : entity_(e), type_(std::move(type)), name_(std::move(name)), before_(std::move(b)), after_(std::move(a)) {}
+    void apply(SceneWorld& w) override { w.setComponent(entity_, type_, after_); }
+    void revert(SceneWorld& w) override { w.setComponent(entity_, type_, before_); }
+    std::string name() const override { return name_; }
+    Guid focus(bool) const override { return entity_; }
+};
 class ReparentCommand final : public Command {
     Guid entity_, oldParent_, newParent_;
     std::optional<Transform> oldLocal_, newLocal_;
@@ -116,6 +128,10 @@ std::unique_ptr<Command> transformCommand(Guid e, std::optional<Transform> befor
 std::unique_ptr<Command> renameCommand(Guid e, std::string before, std::string after) {
     validateLabel(after);
     return std::make_unique<RenameCommand>(e, std::move(before), std::move(after));
+}
+std::unique_ptr<Command> componentCommand(Guid e, std::string type, std::optional<std::vector<uint8_t>> before,
+                                          std::optional<std::vector<uint8_t>> after, std::string name) {
+    return std::make_unique<ComponentCommand>(e, std::move(type), std::move(before), std::move(after), std::move(name));
 }
 bool isDescendant(const SceneWorld& w, Guid entity, Guid ancestor) {
     // Bounded walk: SAGE caps hierarchy depth at 1024.

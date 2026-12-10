@@ -24,6 +24,9 @@ public:
 std::unique_ptr<Command> transformCommand(Guid entity, std::optional<Transform> before, std::optional<Transform> after,
                                           std::string name = "Transform");
 std::unique_ptr<Command> renameCommand(Guid entity, std::string before, std::string after);
+// Replaces (or adds or removes) one engine component's bytes; see SceneWorld::component.
+std::unique_ptr<Command> componentCommand(Guid entity, std::string type, std::optional<std::vector<uint8_t>> before,
+                                          std::optional<std::vector<uint8_t>> after, std::string name);
 // Keeps the entity's world pose: its local transform is recomputed beneath the new parent.
 std::unique_ptr<Command> reparentCommand(const SceneWorld&, Guid entity, Guid newParent);
 // States are created in order, so parents must precede their children.
