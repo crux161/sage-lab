@@ -15,3 +15,27 @@ add_test(NAME sdk_import_regressions COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_sdk_validation.py" "$<TARGET_FILE:sage-lab>" "${_host}")
 set_tests_properties(sdk_import_regressions PROPERTIES TIMEOUT 120)
 
+
+add_executable(sagelab_project_test test_project.cpp)
+target_link_libraries(sagelab_project_test PRIVATE sagelab_sage_backend)
+add_test(NAME project_regressions COMMAND sagelab_project_test)
+
+add_executable(sagelab_thumbnail_test test_thumbnail.cpp)
+target_link_libraries(sagelab_thumbnail_test PRIVATE sagelab_core)
+add_test(NAME thumbnail_regressions COMMAND sagelab_thumbnail_test)
+if(SAGELAB_TEST_SAGE_SDK_ZIP)
+    add_test(NAME project_sdk_build COMMAND sagelab_project_test "${SAGELAB_TEST_SAGE_SDK_ZIP}")
+    set_tests_properties(project_sdk_build PROPERTIES TIMEOUT 120)
+endif()
+
+add_executable(sagelab_scene_test test_scene.cpp)
+target_link_libraries(sagelab_scene_test PRIVATE sagelab_sage_backend)
+add_test(NAME scene_regressions COMMAND sagelab_scene_test)
+if(SAGELAB_TEST_SAGE_SDK_ZIP)
+    add_test(NAME scene_sdk_round_trip COMMAND sagelab_scene_test "${SAGELAB_TEST_SAGE_SDK_ZIP}")
+    set_tests_properties(scene_sdk_round_trip PROPERTIES TIMEOUT 120)
+endif()
+
+add_executable(sagelab_viewport_test test_viewport.cpp)
+target_link_libraries(sagelab_viewport_test PRIVATE sagelab_core)
+add_test(NAME viewport_regressions COMMAND sagelab_viewport_test)

@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "app.hpp"
 #include "backends/sage/sage_backend.hpp"
+#include "project/project.hpp"
+#include "build/build.hpp"
 #include <SDL3/SDL.h>
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -15,8 +19,9 @@ struct TempDirectory {
 }
 int main(int argc, char** argv) {
     try {
-        lab::fs::path registryPath, sdkZip, toolchainRoot;
-        bool validate = false, smoke = false, preferences = false; int frames = 0;
+        lab::fs::path registryPath, sdkZip, toolchainRoot, projectPath, buildAssetsPath, screenshotPath;
+        std::string sceneName;
+        bool validate = false, smoke = false, preferences = false; int frames = 0, windowWidth = 1440, windowHeight = 900;
         for (int i = 1; i < argc; ++i) {
             std::string option(argv[i]);
             auto value = [&]() -> std::string { if (++i >= argc) throw std::runtime_error("Missing value for " + option); return argv[i]; };
@@ -25,6 +30,17 @@ int main(int argc, char** argv) {
             else if (option == "--validate-sdk") { validate = true; sdkZip = value(); }
             else if (option == "--smoke-sdk") { smoke = true; sdkZip = value(); }
             else if (option == "--import-toolchain") toolchainRoot = value();
+            else if (option == "--project") projectPath = value();
+            else if (option == "--scene") sceneName = value();
+            else if (option == "--build-assets") buildAssetsPath = value();
+            else if (option == "--screenshot") screenshotPath = value();
+            else if (option == "--window") {
+                auto size = value();
+                auto split = size.find('x');
+                if (split == std::string::npos) throw std::runtime_error("Window size must look like 1440x900");
+                windowWidth = std::stoi(size.substr(0, split)); windowHeight = std::stoi(size.substr(split + 1));
+                if (windowWidth < 960 || windowHeight < 640) throw std::runtime_error("Window must be at least 960x640");
+            }
             else if (option == "--frames") { frames = std::stoi(value()); if (frames < 1) throw std::runtime_error("Frame limit must be positive"); }
             else if (option == "--preferences") preferences = true;
             else if (option == "--help") {
@@ -33,12 +49,19 @@ int main(int argc, char** argv) {
                           << "  --validate-sdk <zip>        Validate a pack without launching\n"
                           << "  --smoke-sdk <zip>           Validate, dynamically load and check two Vulkan viewports\n"
                           << "  --import-toolchain <root>   Inspect and register a toolchain\n"
+                          << "  --project <path>            Open a .sagelab project on launch\n"
+                          << "  --scene <name>              Open one of the project's scenes on launch (needs --project)\n"
+                          << "  --build-assets <path>       Build a project's assets headlessly with its pinned SDK\n"
                           << "  --registry <directory>      Override the local registry\n"
                           << "  --preferences              Open Preferences on launch\n"
-                          << "  --frames <count>            Exit after rendering this many frames\n";
+                          << "  --frames <count>            Exit after rendering this many frames\n"
+                          << "  --screenshot <path>         Save the final frame as BMP (SDK-free workspace, needs --frames)\n"
+                          << "  --window <width>x<height>   Initial window size (default 1440x900, minimum 960x640)\n";
                 return 0;
             } else throw std::runtime_error("Unknown option: " + option);
         }
+        if (!screenshotPath.empty() && frames == 0) throw std::runtime_error("--screenshot requires --frames");
+        if (!sceneName.empty() && projectPath.empty()) throw std::runtime_error("--scene requires --project");
         TempDirectory temporary;
         if (registryPath.empty()) {
             if (validate || smoke) {
@@ -78,6 +101,25 @@ int main(int argc, char** argv) {
             }
             if (validate) return 0;
         }
-        return lab::runEditor(registry, frames, preferences);
+        if (!buildAssetsPath.empty()) {
+            auto project = lab::Project::open(buildAssetsPath);
+            auto sdks = registry.sdks();
+            auto sdk = std::find_if(sdks.begin(), sdks.end(), [&](const lab::Sdk& s) { return s.id == project.sdkId; });
+            if (sdk == sdks.end()) throw std::runtime_error("Project pins SDK " + project.sdkId + ", which is not installed; import it with --sdk <zip>");
+            std::string compiler;
+            if (!project.toolchainId.empty()) {
+                auto toolchains = registry.toolchains();
+                auto tool = std::find_if(toolchains.begin(), toolchains.end(), [&](const lab::Toolchain& t) { return t.id == project.toolchainId; });
+                if (tool == toolchains.end()) throw std::runtime_error("Project pins toolchain " + project.toolchainId + ", which is not registered");
+                compiler = tool->glslc.string();
+            }
+            std::atomic<bool> cancel{false};
+            auto report = lab::buildProject(project, *sdk, compiler, cancel);
+            std::cout << "Built " << project.name << ": " << report.total << " assets · " << report.rebuilt << " rebuilt · "
+                      << report.cached << " cached · " << report.bytes << " bytes\nPack: " << report.output.string() << '\n';
+            for (const auto& diagnostic : report.diagnostics) std::cout << diagnostic << '\n';
+            return 0;
+        }
+        return lab::runEditor(registry, frames, preferences, projectPath, sceneName, screenshotPath, windowWidth, windowHeight);
     } catch (const std::exception& e) { std::cerr << "SAGE·Lab: " << e.what() << '\n'; return 1; }
 }

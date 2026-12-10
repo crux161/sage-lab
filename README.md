@@ -19,12 +19,16 @@ The exact same Settings / Preferences ingestion & inspection model applies to
 cross-toolchains via `NIMBUS-SDK.json` / `versions.json`), enabling project
 builds and exports across desktop and custom target platforms.
 
-> **Status:** E0 is implemented and locally validated on macOS: docking app,
-> SDK/toolchain Preferences, verified ZIP import, dynamic engine/build-library
-> loading, and two shared-device Vulkan viewports. Published-SDK CI is wired
-> through a URL + SHA-256 workflow dispatch; a hosted run still needs a published
-> pack. See [E0](docs/E0.md), [editor direction](docs/EDITOR_DIRECTION.md), and
-> [SEED.md](SEED.md).
+> **Status:** E0, E1 and E2 are implemented and locally validated on macOS:
+> docking app, SDK/toolchain Preferences, verified ZIP import, dynamic
+> engine/build-library loading, two shared-device Vulkan viewports, `.sagelab`
+> projects, an asset browser with source thumbnails, dependency-tracked
+> incremental asset builds, and SAGEBIN1 scene editing (GUID selection, an
+> outliner, move/rotate/scale gizmos with grid snapping, and an undo journal
+> whose undo returns byte-identical saves). Published-SDK CI is wired through a
+> URL + SHA-256 workflow dispatch; a hosted run still needs a published pack.
+> See [E0](docs/E0.md), [E1](docs/E1.md), [E2](docs/E2.md),
+> [editor direction](docs/EDITOR_DIRECTION.md), and [SEED.md](SEED.md).
 
 The authoring direction combines Flax-inspired game-making workflows with
 Blender-like workspaces and interactions, using an original implementation.
@@ -94,12 +98,13 @@ sage-lab/
 ├── plugins/                # First-party MPL-2.0 plugins
 ├── src/
 │   ├── app/                # Main loop, dock layout, command routing
-│   ├── engine/             # Engine-agnostic host & SDK adapter interfaces
+│   ├── core/               # JSON and transform math shared by the editor
+│   ├── engine/             # Engine-agnostic host, SDK and scene interfaces
 │   ├── backends/
 │   │   └── sage/           # In-process SAGE SDK pack adapter
-│   ├── project/            # .sagelab manifest model, VCS helpers
+│   ├── project/            # .sagelab manifest, scene documents, command journal
 │   ├── asset_browser/      # Asset database view, thumbnails, import
-│   ├── viewport/           # Engine viewport host, selection, gizmos
+│   ├── viewport/           # Scene view, camera, gizmos, outliner & entity inspector
 │   ├── inspector/          # Schema-driven reflective property panels
 │   ├── timeline/           # Deterministic replay scrubbing
 │   ├── material_editor/    # Material parameter/graph authoring & previews
@@ -151,6 +156,21 @@ engine, toolchain and dock layout. **View → Reset workspace** restores the
 initial workspace. Toolchains can be registered from installed NIMBUS/KUMO
 directories, a `sagelab-toolchain.json` folder, or explicit host compiler paths.
 
+Create a project with **File → New project…** (`Cmd+N`), import sources with
+**Import asset…**, and cook them with **Build assets** (`Cmd+B`). The
+`.sagelab` manifest pins the selected engine SDK and toolchain, and builds
+rebuild only the chunks whose sources changed. Headless check:
+`sage-lab --build-assets /path/to/project.sagelab` — see [E1 notes](docs/E1.md).
+
+Create a scene with **File → New scene…** or open one by double-clicking it in
+Assets (`--scene <name>` opens one on launch). Add entities from the Scene pane,
+drag them onto each other to parent them, and pick them in the scene view.
+`Q`/`W`/`E`/`R` switch between select, move, rotate and scale gizmos, the magnet
+toggles grid snapping (`Ctrl`/`Cmd` inverts it while dragging), and
+`F`/`Home` frame the selection or the whole scene. Every edit is one undo step
+(`Cmd+Z`, `Cmd+Shift+Z`). `Cmd+S` writes the engine's canonical SAGEBIN1 bytes,
+so undoing back to the last save produces no diff — see [E2 notes](docs/E2.md).
+
 For a runtime check against an external packaged artifact:
 
 ```sh
@@ -176,8 +196,8 @@ Useful CMake options:
 Detailed exit criteria live in [SEED.md](SEED.md) (§8):
 
 - **E0 — Implemented; published-artifact CI run pending:** SDL3 + ImGui docking window, SDK/toolchain Preferences, verified ZIP import, persistent multi-version registry, dynamic SAGE and build-library loading, two cleared Vulkan viewports, importer regressions and a published-SDK CI workflow.
-- **E1 — Project model & asset browser:** `.sagelab` manifest (pinning engine SDK & toolchain IDs), asset database, incremental asset rebuilds via dynamic `libsage_pack_shared`, import flow.
-- **E2 — Scene viewport, selection, gizmos & undo:** Stable GUID selection, transform gizmos, grid/snap, deterministic command journal.
+- **E1 — Implemented and locally validated:** `.sagelab` manifest (pinning engine SDK & toolchain IDs), asset database with source thumbnails, incremental asset rebuilds via dynamic `libsage_pack_shared`, import flow.
+- **E2 — Implemented and locally validated:** SAGEBIN1 scenes through the S3 entity ABI, stable GUID selection, outliner with reparenting, translate/rotate/scale gizmos, grid/snap, and a command journal (move, reparent, create, delete, property edit) whose undo and redo restore byte-identical scenes.
 - **E3 — Reflective inspector:** Schema-driven property panels generated from engine reflection metadata.
 - **E4 — Play-in-editor & deterministic timeline:** In-process play/pause/stop, hot-reload, replay scrubbing.
 - **E5 — Asset & material editors:** Material, texture, audio bank, schema, and volume authoring views.
@@ -191,7 +211,7 @@ Status of upstream SAGE prerequisites (see `sage/docs/ROADMAP.md` S0–S6):
 2. **[Done — S0]** Explicit top-level permissive `LICENSE` (Apache-2.0) and license/reverse-dependency CI gate in SAGE.
 3. **[Done — S1]** Native Vulkan device/texture interop, multi-viewport/offscreen output textures, multi-swapchain handles, external SDL3 window hooks, and desktop authoring vs. KUMO 128 MiB VRAM budget separation.
 4. **[Done — S2]** `libsage_pack` incremental build library with dependency/hash cache, delta patch overlays, deduplicated codecs, and `SAGEPAK2` entry/cold-trailer enumeration.
-5. **[Planned — S3]** Persistent `SageGuid` identifiers, entity hierarchy, and `SAGEBIN1` scenes (unblocks E2).
+5. **[Done — S3]** Persistent `SageGuid` identifiers, entity hierarchy, labels/tags, ray picking, and `SAGEBIN1` scenes (used by E2).
 6. **[Planned — S4]** Editor-reflective `SAGEBIN1` schema metadata (`SCHM` + strippable `META` chunk) (unblocks E3).
 7. **[Planned — S5]** PIE sim/render split & unified deterministic replay snapshots (unblocks E4).
 8. **[Planned — S6]** Formalized `SageConsoleOps` platform-layer vtable & standalone `sage_player` (unblocks E6).

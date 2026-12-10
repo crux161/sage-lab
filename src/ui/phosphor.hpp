@@ -47,4 +47,13 @@ inline constexpr const char* Check = "\uE182";
 inline constexpr const char* Package = "\uE390";
 inline constexpr const char* List = "\uE2F0";
 inline constexpr const char* Sparkle = "\uE6A2";
+inline constexpr const char* ArrowsOutCardinal = "\uE0A4";
+inline constexpr const char* ArrowClockwise = "\uE036";
+inline constexpr const char* ArrowsOut = "\uE0A2";
+inline constexpr const char* Magnet = "\uE680";
+inline constexpr const char* FloppyDisk = "\uE248";
+inline constexpr const char* ArrowUUpLeft = "\uE08A";
+inline constexpr const char* ArrowUUpRight = "\uE08C";
+inline constexpr const char* Trash = "\uE4A6";
+inline constexpr const char* FrameCorners = "\uE626";
 }

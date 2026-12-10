@@ -6,3 +6,6 @@
 	path = third_party/SDL
 	url = https://github.com/libsdl-org/SDL.git
 	branch = release-3.4.x
+[submodule "third_party/stb"]
+	path = third_party/stb
+	url = https://github.com/nothings/stb.git
