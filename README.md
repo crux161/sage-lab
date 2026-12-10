@@ -19,17 +19,21 @@ The exact same Settings / Preferences ingestion & inspection model applies to
 cross-toolchains via `NIMBUS-SDK.json` / `versions.json`), enabling project
 builds and exports across desktop and custom target platforms.
 
-> **Status:** E0–E3 are implemented and locally validated on macOS:
+> **Status:** E0–E3 and E4's play-in-editor and deterministic timeline are
+> implemented and locally validated on macOS:
 > docking app, SDK/toolchain Preferences, verified ZIP import, dynamic
 > engine/build-library loading, two shared-device Vulkan viewports, `.sagelab`
 > projects, an asset browser with source thumbnails, dependency-tracked
 > incremental asset builds, and SAGEBIN1 scene editing (GUID selection, an
 > outliner, move/rotate/scale gizmos with grid snapping, and an undo journal
 > whose undo returns byte-identical saves), and inspector panels generated from
-> SAGE's schema reflection for project schema files and scene components.
+> SAGE's schema reflection for project schema files and scene components, and
+> play-in-editor over SAGE's deterministic replay (pause, single-step, scrub to
+> any recorded tick, resume from a chosen tick). Script and material hot-reload
+> (the rest of E4) wait on an engine-rendered viewport and script assets.
 > Published-SDK CI is wired through a
 > URL + SHA-256 workflow dispatch; a hosted run still needs a published pack.
-> See [E0](docs/E0.md), [E1](docs/E1.md), [E2](docs/E2.md), [E3](docs/E3.md),
+> See [E0](docs/E0.md), [E1](docs/E1.md), [E2](docs/E2.md), [E3](docs/E3.md), [E4](docs/E4.md),
 > [editor direction](docs/EDITOR_DIRECTION.md), and [SEED.md](SEED.md).
 
 The authoring direction combines Flax-inspired game-making workflows with
@@ -182,6 +186,17 @@ annotations stay put) before SAGE recompiles it to confirm the result
 (`--asset <name>` opens one on launch; `--scene <name> --entity <label>`
 selects an entity) — see [E3 notes](docs/E3.md).
 
+Play (`Cmd+P`, or the button under the scene view) simulates a copy of the
+open scene with the engine's physics at its fixed tick; the edited scene is
+untouched, so stopping (`Cmd+Shift+P`) returns to it exactly. While playing,
+the hierarchy and Inspector show the simulation live and read-only, and the
+Inspector can push a selected body. Every tick is recorded: drag the timeline
+or step (`Cmd+[`, `Cmd+]`) to inspect any recorded tick bit for bit, play to
+replay the recording and continue past it, or choose **Resume here** to
+discard the recorded future and simulate a new one from that tick. Pushes are
+recorded too, so rewinding replays them exactly (`--play <ticks>`, `--push`
+and `--seek` script this on launch) — see [E4 notes](docs/E4.md).
+
 For a runtime check against an external packaged artifact:
 
 ```sh
@@ -210,7 +225,7 @@ Detailed exit criteria live in [SEED.md](SEED.md) (§8):
 - **E1 — Implemented and locally validated:** `.sagelab` manifest (pinning engine SDK & toolchain IDs), asset database with source thumbnails, incremental asset rebuilds via dynamic `libsage_pack_shared`, import flow.
 - **E2 — Implemented and locally validated:** SAGEBIN1 scenes through the S3 entity ABI, stable GUID selection, outliner with reparenting, translate/rotate/scale gizmos, grid/snap, and a command journal (move, reparent, create, delete, property edit) whose undo and redo restore byte-identical scenes.
 - **E3 — Implemented and locally validated:** Inspector panels generated from S4 schema metadata (types, ranges, units, enums, flags, tooltips, categories, display hints) with engine-side validation, for project schema INIs (saved by rewriting only changed values, then recompiled to verify) and scene components (undo to byte-identical scenes).
-- **E4 — Play-in-editor & deterministic timeline:** In-process play/pause/stop, hot-reload, replay scrubbing.
+- **E4 — Play-in-editor & deterministic timeline (play and timeline implemented; hot-reload pending):** In-process play/pause/stop over S5 replay, live read-only inspection, recorded pushes, scrubbing to any recorded tick and resuming from a chosen one. Script and material hot-reload wait on an engine-rendered scene viewport and script assets.
 - **E5 — Asset & material editors:** Material, texture, audio bank, schema, and volume authoring views.
 - **E6 — Export pipeline & console plugin registry:** Standalone game packaging using configured host/cross-toolchains (e.g., NIMBUS/KUMO), external console plugin dispatch, license manifest gate.
 
@@ -224,7 +239,7 @@ Status of upstream SAGE prerequisites (see `sage/docs/ROADMAP.md` S0–S6):
 4. **[Done — S2]** `libsage_pack` incremental build library with dependency/hash cache, delta patch overlays, deduplicated codecs, and `SAGEPAK2` entry/cold-trailer enumeration.
 5. **[Done — S3]** Persistent `SageGuid` identifiers, entity hierarchy, labels/tags, ray picking, and `SAGEBIN1` scenes (used by E2).
 6. **[Done — S4]** Editor-reflective `SAGEBIN1` schema metadata (`SCHM` + strippable `META` chunk) (used by E3).
-7. **[Planned — S5]** PIE sim/render split & unified deterministic replay snapshots (unblocks E4).
+7. **[Done — S5]** PIE sim/render split & unified deterministic replay snapshots (used by E4).
 8. **[Planned — S6]** Formalized `SageConsoleOps` platform-layer vtable & standalone `sage_player` (unblocks E6).
 
 ## Licensing

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "sage_scene.hpp"
+#include "sage_play.hpp"
 #include "scene_abi_v1.hpp"
 #include "sdk_header.hpp"
 #include <SDL3/SDL.h>
@@ -132,6 +133,7 @@ struct Api {
 class SageWorld final : public SceneWorld {
     std::shared_ptr<Api> api_;
     abi::World* world_ = nullptr;
+    bool owned_ = true; // false for views of a play session's world
     abi::Entity entity(Guid g) const {
         auto e = g.null() ? 0 : api_->find(world_, toAbi(g));
         if (!e) throw std::runtime_error("Scene entity " + formatGuid(g) + " does not exist");
@@ -155,8 +157,8 @@ class SageWorld final : public SceneWorld {
         return value;
     }
 public:
-    SageWorld(std::shared_ptr<Api> api, abi::World* world) : api_(std::move(api)), world_(world) {}
-    ~SageWorld() override { api_->worldDestroy(world_); }
+    SageWorld(std::shared_ptr<Api> api, abi::World* world, bool owned = true) : api_(std::move(api)), world_(world), owned_(owned) {}
+    ~SageWorld() override { if (owned_) api_->worldDestroy(world_); }
     SageWorld(const SageWorld&) = delete;
     SageWorld& operator=(const SageWorld&) = delete;
     abi::World* handle() const { return world_; }
@@ -290,6 +292,8 @@ public:
 class SageRuntime final : public SceneRuntime {
     std::shared_ptr<Api> api_;
     std::string sdk_;
+    std::shared_ptr<sage_play::Api> play_;
+    std::string playError_;
     abi::World* fresh() {
         auto config = api_->configDefault();
         config.maxEntities = maxSceneEntities;
@@ -298,7 +302,11 @@ class SageRuntime final : public SceneRuntime {
         return w;
     }
 public:
-    SageRuntime(std::shared_ptr<Api> api, std::string sdk) : api_(std::move(api)), sdk_(std::move(sdk)) {}
+    SageRuntime(std::shared_ptr<Api> api, const Sdk& sdk) : api_(std::move(api)), sdk_(sdk.id) {
+        // Play is optional: SDKs without S5 replay still edit scenes.
+        try { play_ = sage_play::load(sdk); }
+        catch (const std::exception& e) { playError_ = std::string("This SDK cannot play scenes: ") + e.what(); }
+    }
     std::unique_ptr<SceneWorld> create() override { return std::make_unique<SageWorld>(api_, fresh()); }
     std::unique_ptr<SceneWorld> load(const std::vector<uint8_t>& bytes) override {
         // Wrapped before loading so a rejected file still releases the world.
@@ -309,12 +317,17 @@ public:
         return world;
     }
     std::string sdkId() const override { return sdk_; }
+    std::string playSupport() const override { return playError_; }
+    std::unique_ptr<PlaySession> play(const std::vector<uint8_t>& bytes, const PlayOptions& options) override {
+        if (!play_) throw std::runtime_error(playError_);
+        return sage_play::start(play_, [api = api_](abi::World* w) { return std::make_unique<SageWorld>(api, w, false); }, bytes, options);
+    }
 };
 }
 std::unique_ptr<SceneRuntime> loadSageScenes(const Sdk& sdk) {
     // Revalidate immediately before loading; installed files may have changed.
     auto verified = validateSdk(sdk.root);
     if (verified.id != sdk.id) throw std::runtime_error("Installed SDK identity changed; reimport it");
-    return std::make_unique<SageRuntime>(std::make_shared<Api>(verified), verified.id);
+    return std::make_unique<SageRuntime>(std::make_shared<Api>(verified), verified);
 }
 }

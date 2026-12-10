@@ -18,8 +18,9 @@ public:
     Camera camera;
     Tool tool = Tool::Move;
     Snap snap;
-    // Draws into the current window; returns the canvas size in points.
-    ImVec2 draw(SceneDocument* doc, ImTextureID background, const nodo::Fonts& fonts, std::string& status);
+    // Draws into the current window, leaving `footer` points below the canvas;
+    // returns the canvas size in points. Read-only documents get no gizmo.
+    ImVec2 draw(SceneDocument* doc, ImTextureID background, const nodo::Fonts& fonts, std::string& status, float footer = 0);
     bool dragging() const { return drag_.has_value(); }
     void cancel(SceneDocument* doc);
     void frameSelection(SceneDocument& doc);

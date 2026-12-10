@@ -35,6 +35,7 @@ inline constexpr const char* Link = "\uE2E2";
 inline constexpr const char* Graph = "\uEB58";
 inline constexpr const char* ArrowSquareOut = "\uE5DE";
 inline constexpr const char* CaretDown = "\uE136";
+inline constexpr const char* CaretLeft = "\uE138";
 inline constexpr const char* CaretRight = "\uE13A";
 inline constexpr const char* CaretUp = "\uE13C";
 inline constexpr const char* Palette = "\uE6C8";

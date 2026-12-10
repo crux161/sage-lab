@@ -27,6 +27,11 @@ public:
     const Journal& journal() const { return journal_; }
     uint64_t revision() const { return revision_; }
     bool dirty() const { return journal_.dirty(); }
+    // A read-only document shows a world that changes outside the journal (a
+    // play session's): every mutation throws, and simulated() refreshes views.
+    bool readOnly() const { return readOnly_; }
+    void setReadOnly(bool r) { readOnly_ = r; }
+    void simulated() { ++revision_; }
 
     void execute(std::unique_ptr<Command>);
     void record(std::unique_ptr<Command>);
@@ -49,8 +54,10 @@ private:
     std::filesystem::path path_;
     Journal journal_;
     Guid selection_;
+    bool readOnly_ = false;
     uint64_t revision_ = 1, structure_ = 1, indexed_ = 0;
     Index index_;
     void focus(Guid g) { select(g); ++revision_; ++structure_; }
+    void writable() const;
 };
 }

@@ -39,6 +39,7 @@ add_library(sagelab_core STATIC
     src/core/json.cpp
     src/project/project.cpp
     src/project/journal.cpp
+    src/project/play_controller.cpp
     src/project/scene_document.cpp
     src/project/schema_document.cpp
     src/asset_browser/thumbnail.cpp
@@ -54,6 +55,7 @@ target_link_libraries(sagelab_core PUBLIC json-c::json-c OpenSSL::Crypto LibArch
 
 add_library(sagelab_sage_backend STATIC
     src/backends/sage/sage_backend.cpp
+    src/backends/sage/sage_play.cpp
     src/backends/sage/sage_scene.cpp
     src/backends/sage/sage_schema.cpp
     src/backends/sage/schema_ini.cpp
@@ -67,6 +69,7 @@ add_executable(sage-lab
     src/app/app.cpp
     src/ui/nodo.cpp
     src/viewport/scene_view.cpp
+    src/viewport/play_bar.cpp
     src/viewport/scene_panels.cpp
     src/inspector/property_grid.cpp
 )

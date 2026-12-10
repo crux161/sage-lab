@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "scene.hpp"
+#include "play.hpp"
 #include <openssl/rand.h>
 #include <cctype>
 #include <stdexcept>
@@ -39,5 +40,9 @@ Guid randomGuid() {
         for (int i = 0; i < 8; ++i) { guid.hi = (guid.hi << 8) | bytes[i]; guid.lo = (guid.lo << 8) | bytes[8 + i]; }
     } while (guid.null());
     return guid;
+}
+std::string SceneRuntime::playSupport() const { return "This engine cannot play scenes"; }
+std::unique_ptr<PlaySession> SceneRuntime::play(const std::vector<uint8_t>&, const PlayOptions&) {
+    throw std::runtime_error(playSupport());
 }
 }

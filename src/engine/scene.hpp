@@ -13,6 +13,8 @@
 // Entities are addressed only by persistent GUID, never by runtime handle, so
 // undo/redo survives destroy/recreate cycles.
 namespace lab {
+class PlaySession;
+struct PlayOptions;
 struct Guid {
     uint64_t lo = 0, hi = 0;
     bool null() const { return !lo && !hi; }
@@ -95,5 +97,9 @@ public:
     virtual std::unique_ptr<SceneWorld> create() = 0;
     virtual std::unique_ptr<SceneWorld> load(const std::vector<uint8_t>& bytes) = 0;
     virtual std::string sdkId() const = 0;
+    // Empty when play() works with this engine; otherwise the reason it does not.
+    virtual std::string playSupport() const;
+    // Starts simulating a copy of the scene `bytes` (engine/play.hpp). Throws if unsupported.
+    virtual std::unique_ptr<PlaySession> play(const std::vector<uint8_t>& bytes, const PlayOptions& options);
 };
 }

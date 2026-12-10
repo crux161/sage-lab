@@ -21,6 +21,14 @@ int main(int argc, char** argv) {
     try {
         lab::fs::path registryPath, sdkZip, toolchainRoot, projectPath, buildAssetsPath, screenshotPath;
         std::string sceneName, assetName, entityName;
+        lab::PlayLaunch play;
+        auto count = [](const std::string& option, const std::string& text) {
+            size_t used = 0;
+            long long n = -1;
+            try { n = std::stoll(text, &used); } catch (const std::exception&) { used = 0; }
+            if (used == 0 || used != text.size() || n < 0) throw std::runtime_error(option + " needs a tick count, not " + text);
+            return int64_t(n);
+        };
         bool validate = false, smoke = false, preferences = false; int frames = 0, windowWidth = 1440, windowHeight = 900;
         for (int i = 1; i < argc; ++i) {
             std::string option(argv[i]);
@@ -34,6 +42,25 @@ int main(int argc, char** argv) {
             else if (option == "--scene") sceneName = value();
             else if (option == "--asset") assetName = value();
             else if (option == "--entity") entityName = value();
+            else if (option == "--play") play.ticks = count(option, value());
+            else if (option == "--seek") play.seek = count(option, value());
+            else if (option == "--push") {
+                // <tick>:<x>,<y>,<z>
+                const auto text = value();
+                const auto colon = text.find(':');
+                if (colon == std::string::npos) throw std::runtime_error("--push must look like 60:3,0,0");
+                play.pushTick = count(option, text.substr(0, colon));
+                std::string rest = text.substr(colon + 1);
+                for (int axis = 0; axis < 3; ++axis) {
+                    const auto comma = rest.find(',');
+                    if ((axis < 2) != (comma != std::string::npos)) throw std::runtime_error("--push must look like 60:3,0,0");
+                    size_t used = 0;
+                    const auto part = axis < 2 ? rest.substr(0, comma) : rest;
+                    try { play.push[size_t(axis)] = std::stof(part, &used); } catch (const std::exception&) { used = 0; }
+                    if (used == 0 || used != part.size() || !std::isfinite(play.push[size_t(axis)])) throw std::runtime_error("--push has a bad number: " + part);
+                    if (axis < 2) rest = rest.substr(comma + 1);
+                }
+            }
             else if (option == "--build-assets") buildAssetsPath = value();
             else if (option == "--screenshot") screenshotPath = value();
             else if (option == "--window") {
@@ -55,6 +82,9 @@ int main(int argc, char** argv) {
                           << "  --scene <name>              Open one of the project's scenes on launch (needs --project)\n"
                           << "  --entity <label>            Select an entity of that scene on launch (needs --scene)\n"
                           << "  --asset <name>              Select a project asset on launch; schemas open in the Inspector\n"
+                          << "  --play <ticks>              Play the scene on launch, simulate that many ticks and pause (needs --scene)\n"
+                          << "  --push <tick>:<x>,<y>,<z>   While --play runs, push the --entity selection by that velocity (m/s) at a tick\n"
+                          << "  --seek <tick>               After --play, show that recorded tick\n"
                           << "  --build-assets <path>       Build a project's assets headlessly with its pinned SDK\n"
                           << "  --registry <directory>      Override the local registry\n"
                           << "  --preferences              Open Preferences on launch\n"
@@ -68,6 +98,10 @@ int main(int argc, char** argv) {
         if (!sceneName.empty() && projectPath.empty()) throw std::runtime_error("--scene requires --project");
         if (!assetName.empty() && projectPath.empty()) throw std::runtime_error("--asset requires --project");
         if (!entityName.empty() && sceneName.empty()) throw std::runtime_error("--entity requires --scene");
+        if (play.ticks >= 0 && sceneName.empty()) throw std::runtime_error("--play requires --scene");
+        if ((play.seek >= 0 || play.pushTick >= 0) && play.ticks < 0) throw std::runtime_error("--seek and --push require --play");
+        if (play.pushTick >= 0 && entityName.empty()) throw std::runtime_error("--push requires --entity");
+        if (play.seek > play.ticks || (play.pushTick >= 0 && play.pushTick >= play.ticks)) throw std::runtime_error("--seek and --push must fall within the --play ticks");
         TempDirectory temporary;
         if (registryPath.empty()) {
             if (validate || smoke) {
@@ -126,6 +160,6 @@ int main(int argc, char** argv) {
             for (const auto& diagnostic : report.diagnostics) std::cout << diagnostic << '\n';
             return 0;
         }
-        return lab::runEditor(registry, frames, preferences, projectPath, sceneName, screenshotPath, windowWidth, windowHeight, assetName, entityName);
+        return lab::runEditor(registry, frames, preferences, projectPath, sceneName, screenshotPath, windowWidth, windowHeight, assetName, entityName, play);
     } catch (const std::exception& e) { std::cerr << "SAGE·Lab: " << e.what() << '\n'; return 1; }
 }

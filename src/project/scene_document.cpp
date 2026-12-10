@@ -42,36 +42,46 @@ void SceneDocument::write(const fs::path& path, const std::vector<uint8_t>& byte
         fs::rename(temporary, path);
     } catch (...) { std::error_code ec; fs::remove(temporary, ec); throw; }
 }
+void SceneDocument::writable() const {
+    if (readOnly_) throw std::runtime_error("This scene is playing; stop it to edit");
+}
 void SceneDocument::execute(std::unique_ptr<Command> command) {
+    writable();
     const Guid target = journal_.execute(*world_, std::move(command));
     focus(target);
 }
 void SceneDocument::record(std::unique_ptr<Command> command) {
+    writable();
     const Guid target = command->focus(true);
     journal_.record(std::move(command));
     focus(target);
 }
 void SceneDocument::preview(Guid entity, const std::optional<Transform>& t) {
+    writable();
     world_->setTransform(entity, t);
     ++revision_;
 }
 void SceneDocument::previewComponent(Guid entity, const std::string& type, const std::optional<std::vector<uint8_t>>& bytes) {
+    writable();
     world_->setComponent(entity, type, bytes);
     ++revision_;
 }
 bool SceneDocument::undo() {
+    writable();
     auto target = journal_.undo(*world_);
     if (!target) return false;
     focus(*target);
     return true;
 }
 bool SceneDocument::redo() {
+    writable();
     auto target = journal_.redo(*world_);
     if (!target) return false;
     focus(*target);
     return true;
 }
 void SceneDocument::save() {
+    writable();
     write(path_, world_->serialize());
     journal_.markSaved();
 }

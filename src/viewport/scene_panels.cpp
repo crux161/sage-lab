@@ -64,6 +64,11 @@ EntityState newEntity(const SceneDocument& doc, NewEntity kind, Guid parent, mat
 void ScenePanels::contextMenu(SceneDocument& doc, Guid guid, Requests& r) {
     if (!ImGui::BeginPopupContextItem("entity-menu")) return;
     doc.select(guid);
+    if (doc.readOnly()) {
+        if (ImGui::MenuItem("Frame in view", "F")) r.frame = true;
+        ImGui::EndPopup();
+        return;
+    }
     if (ImGui::BeginMenu("Add child")) { addMenu(r, guid); ImGui::EndMenu(); }
     if (ImGui::MenuItem("Rename", "F2")) { renaming_ = guid; focusRename_ = true; std::snprintf(renameBuffer_, sizeof(renameBuffer_), "%s", doc.world().label(guid).c_str()); }
     if (ImGui::MenuItem("Clear parent", nullptr, false, !doc.world().parent(guid).null())) pendingReparent_ = std::make_pair(guid, Guid{});
@@ -94,16 +99,16 @@ bool ScenePanels::node(SceneDocument& doc, Guid guid, Requests& r, std::string& 
     const bool collider = doc.world().physics(guid).has_value();
     const bool open = ImGui::TreeNodeEx("entity", flags, "%s  %s", collider ? icon::Cube : icon::Circle, n.label.c_str());
     if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) { doc.select(guid); clicked = true; }
-    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+    if (!doc.readOnly() && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
         renaming_ = guid; focusRename_ = true;
         std::snprintf(renameBuffer_, sizeof(renameBuffer_), "%s", doc.world().label(guid).c_str());
     }
-    if (ImGui::BeginDragDropSource()) {
+    if (!doc.readOnly() && ImGui::BeginDragDropSource()) {
         ImGui::SetDragDropPayload(payloadType, &guid, sizeof(Guid));
         ImGui::Text("%s  %s", icon::TreeStructure, n.label.c_str());
         ImGui::EndDragDropSource();
     }
-    if (ImGui::BeginDragDropTarget()) {
+    if (!doc.readOnly() && ImGui::BeginDragDropTarget()) {
         if (auto p = ImGui::AcceptDragDropPayload(payloadType)) {
             Guid child;
             std::memcpy(&child, p->Data, sizeof(Guid));
@@ -120,13 +125,16 @@ bool ScenePanels::node(SceneDocument& doc, Guid guid, Requests& r, std::string& 
     return clicked;
 }
 bool ScenePanels::outliner(SceneDocument& doc, const nodo::Fonts& fonts, Requests& r, std::string& status) {
-    if (nodo::button(icon::Plus, "Add", "Add an entity at the centre of the view")) ImGui::OpenPopup("add-entity");
-    if (ImGui::BeginPopup("add-entity")) { addMenu(r, {}); ImGui::EndPopup(); }
-    ImGui::SameLine();
-    ImGui::BeginDisabled(doc.selection().null());
-    if (nodo::button(icon::Trash, "Delete", "Delete the selected entity and its children (Delete)")) r.remove = true;
-    ImGui::EndDisabled();
-    nodo::eyebrow(fonts, (std::to_string(doc.index().nodes.size()) + " ENTITIES  ·  DRAG ONTO AN ENTITY TO PARENT").c_str());
+    const bool editable = !doc.readOnly();
+    if (editable) {
+        if (nodo::button(icon::Plus, "Add", "Add an entity at the centre of the view")) ImGui::OpenPopup("add-entity");
+        if (ImGui::BeginPopup("add-entity")) { addMenu(r, {}); ImGui::EndPopup(); }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(doc.selection().null());
+        if (nodo::button(icon::Trash, "Delete", "Delete the selected entity and its children (Delete)")) r.remove = true;
+        ImGui::EndDisabled();
+    } else nodo::badge("PLAYING  ·  READ-ONLY", nodo::color::warning);
+    nodo::eyebrow(fonts, (std::to_string(doc.index().nodes.size()) + (editable ? " ENTITIES  ·  DRAG ONTO AN ENTITY TO PARENT" : " ENTITIES  ·  LIVE")).c_str());
     bool clicked = false;
     pendingReparent_.reset(); pendingRename_.reset();
     ImGui::BeginChild("outliner-tree", {0, 0}, ImGuiChildFlags_None);
@@ -136,7 +144,7 @@ bool ScenePanels::outliner(SceneDocument& doc, const nodo::Fonts& fonts, Request
     const ImVec2 rest{std::max(ImGui::GetContentRegionAvail().x, 1.0f), std::max(ImGui::GetContentRegionAvail().y, 28.0f)};
     ImGui::InvisibleButton("##scene-root", rest);
     if (ImGui::IsItemClicked()) doc.select({});
-    if (ImGui::BeginDragDropTarget()) {
+    if (editable && ImGui::BeginDragDropTarget()) {
         if (auto p = ImGui::AcceptDragDropPayload(payloadType)) {
             Guid child;
             std::memcpy(&child, p->Data, sizeof(Guid));
@@ -147,8 +155,8 @@ bool ScenePanels::outliner(SceneDocument& doc, const nodo::Fonts& fonts, Request
     const bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
     ImGui::EndChild();
     if (focused && renaming_.null() && !ImGui::GetIO().WantTextInput && !doc.selection().null()) {
-        if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) r.remove = true;
-        if (ImGui::IsKeyPressed(ImGuiKey_F2, false)) {
+        if (editable && (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false))) r.remove = true;
+        if (editable && ImGui::IsKeyPressed(ImGuiKey_F2, false)) {
             renaming_ = doc.selection(); focusRename_ = true;
             std::snprintf(renameBuffer_, sizeof(renameBuffer_), "%s", doc.world().label(renaming_).c_str());
         }
@@ -211,7 +219,11 @@ void ScenePanels::inspector(SceneDocument& doc, const nodo::Fonts& fonts, Reques
     }
     const std::string id = formatGuid(g);
     ImGui::PushID(id.c_str());
+    // While playing, fields track the simulation live but cannot be edited.
+    const bool editable = !doc.readOnly();
+    ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 0.85f);
     nodo::eyebrow(fonts, "NAME");
+    ImGui::BeginDisabled(!editable);
     const ImGuiID nameId = ImGui::GetID("##name");
     if (ImGui::GetActiveID() != nameId) std::snprintf(nameBuffer_, sizeof(nameBuffer_), "%s", world.label(g).c_str());
     ImGui::SetNextItemWidth(-1);
@@ -219,6 +231,7 @@ void ScenePanels::inspector(SceneDocument& doc, const nodo::Fonts& fonts, Reques
     if (ImGui::IsItemDeactivatedAfterEdit() && nameBuffer_ != world.label(g)) {
         try { doc.execute(renameCommand(g, world.label(g), nameBuffer_)); } catch (const std::exception& e) { status = e.what(); }
     }
+    ImGui::EndDisabled();
     nodo::eyebrow(fonts, "IDENTITY");
     nodo::mono(fonts, id.c_str());
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("Persistent SageGuid. Click to copy.");
@@ -227,7 +240,8 @@ void ScenePanels::inspector(SceneDocument& doc, const nodo::Fonts& fonts, Reques
     nodo::muted(parent.null() ? "Parent: scene root" : ("Parent: " + doc.displayName(parent)).c_str());
     nodo::rule();
 
-    nodo::eyebrow(fonts, "TRANSFORM  ·  LOCAL");
+    nodo::eyebrow(fonts, editable ? "TRANSFORM  ·  LOCAL" : "TRANSFORM  ·  LOCAL  ·  SIMULATED");
+    ImGui::BeginDisabled(!editable);
     const auto local = world.transform(g);
     Transform t = local.value_or(Transform{});
     if (eulerFor_ != g || eulerSource_ != t.rotation) {
@@ -265,11 +279,14 @@ void ScenePanels::inspector(SceneDocument& doc, const nodo::Fonts& fonts, Reques
     if (ImGui::Button("Reset transform") && local && !sameTransform(*local, Transform{})) {
         try { doc.execute(transformCommand(g, local, Transform{}, "Reset transform")); } catch (const std::exception& e) { status = e.what(); }
     }
+    ImGui::EndDisabled();
     ImGui::SameLine();
     if (ImGui::Button("Frame in view")) r.frame = true;
 
     std::vector<std::string> generated;
+    ImGui::BeginDisabled(!editable);
     if (schemas) generated = componentPanels(doc, g, fonts, status, *schemas);
+    ImGui::EndDisabled();
     const bool reflectedPhysics = std::find(generated.begin(), generated.end(), "SagePhysicsBody") != generated.end();
     const bool reflectedAudio = std::find(generated.begin(), generated.end(), "SageAudioTrigger") != generated.end();
     if (auto body = world.physics(g); body && !reflectedPhysics) {
@@ -297,6 +314,7 @@ void ScenePanels::inspector(SceneDocument& doc, const nodo::Fonts& fonts, Reques
         }
         for (const auto& tag : state.tags) nodo::badge(tag.c_str());
     }
+    ImGui::PopStyleVar();
     ImGui::PopID();
 }
 }

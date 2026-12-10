@@ -122,6 +122,7 @@ void SceneView::frameAll(SceneDocument& doc) {
     camera.distance = std::clamp(math::length(high - low) * 1.4f, 3.0f, 2000.0f);
 }
 void SceneView::toolbar(SceneDocument* doc) {
+    ImGui::BeginDisabled(doc && doc->readOnly());
     auto choose = [&](const char* glyph, Tool value, const char* tip) {
         if (nodo::tool(glyph, tool == value, tip)) tool = value;
         ImGui::SameLine(0, 4);
@@ -141,6 +142,7 @@ void SceneView::toolbar(SceneDocument* doc) {
         snap.move = std::max(snap.move, 0.001f); snap.rotateDegrees = std::max(snap.rotateDegrees, 0.1f); snap.scale = std::max(snap.scale, 0.001f);
         ImGui::EndPopup();
     }
+    ImGui::EndDisabled();
     ImGui::SameLine(0, 16);
     ImGui::BeginDisabled(!doc || doc->selection().null());
     if (nodo::tool(icon::FrameCorners, false, "Frame selection (F)") && doc) frameSelection(*doc);
@@ -249,11 +251,12 @@ void SceneView::drawGizmo(ImDrawList* dl, const View& v, const Transform& world,
         dl->AddRect({o->x - 6, o->y - 6}, {o->x + 6, o->y + 6}, c, 1.0f, 0, highlight == gizmo::Free ? 2.5f : 1.5f);
     }
 }
-ImVec2 SceneView::draw(SceneDocument* doc, ImTextureID background, const nodo::Fonts& fonts, std::string& status) {
+ImVec2 SceneView::draw(SceneDocument* doc, ImTextureID background, const nodo::Fonts& fonts, std::string& status, float footer) {
     auto& io = ImGui::GetIO();
     toolbar(doc);
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     ImVec2 size = ImGui::GetContentRegionAvail();
+    size.y -= footer;
     size.x = std::max(size.x, 1.0f); size.y = std::max(size.y, 1.0f);
     const ImVec2 end{pos.x + size.x, pos.y + size.y};
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -290,6 +293,8 @@ ImVec2 SceneView::draw(SceneDocument* doc, ImTextureID background, const nodo::F
         return size;
     }
     refresh(*doc);
+    const bool editable = !doc->readOnly(); // a playing scene is shown, picked and framed, never edited
+    if (!editable && drag_) cancel(doc);
     const Item* selected = nullptr;
     for (const auto& item : items_) if (item.guid == doc->selection()) selected = &item;
 
@@ -300,9 +305,9 @@ ImVec2 SceneView::draw(SceneDocument* doc, ImTextureID background, const nodo::F
         if (ImGui::IsKeyPressed(ImGuiKey_R, false)) tool = Tool::Scale;
         if (ImGui::IsKeyPressed(ImGuiKey_F, false) && selected) frameSelection(*doc);
         if (ImGui::IsKeyPressed(ImGuiKey_Home, false)) frameAll(*doc);
-        if ((ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) && selected) deleteRequested_ = true;
+        if (editable && (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) && selected) deleteRequested_ = true;
     }
-    if (!drag_) hoverHandle_ = hovered && selected ? hitHandle(view, selected->world, mouse) : -1;
+    if (!drag_) hoverHandle_ = hovered && selected && editable ? hitHandle(view, selected->world, mouse) : -1;
     if (leftClicked && !io.KeyAlt && !drag_) {
         if (hoverHandle_ >= 0 && selected) {
             try {
@@ -349,12 +354,13 @@ ImVec2 SceneView::draw(SceneDocument* doc, ImTextureID background, const nodo::F
             const auto label = doc->displayName(selected->guid);
             dl->AddText(fonts.body, 16, {s->x + 10, s->y + 8}, accent, label.c_str());
         }
-        drawGizmo(dl, view, selected->world, drag_ ? drag_->handle() : hoverHandle_);
+        if (editable) drawGizmo(dl, view, selected->world, drag_ ? drag_->handle() : hoverHandle_);
     }
     const char* toolName = tool == Tool::Select ? "Select" : tool == Tool::Move ? "Move" : tool == Tool::Rotate ? "Rotate" : "Scale";
     char overlay[160];
     if (drag_) std::snprintf(overlay, sizeof(overlay), "%s  ·  %s", toolName, drag_->readout().c_str());
     else if (snap.enabled) std::snprintf(overlay, sizeof(overlay), "%s  ·  snap %.2f m / %.0f° / %.2f", toolName, double(snap.move), double(snap.rotateDegrees), double(snap.scale));
+    else if (!editable) std::snprintf(overlay, sizeof(overlay), "Playing  ·  read-only");
     else std::snprintf(overlay, sizeof(overlay), "%s", toolName);
     dl->AddText(fonts.micro, 13, {pos.x + 12, pos.y + 10}, ImGui::GetColorU32(nodo::color::muted), overlay);
     char count[48];
@@ -362,6 +368,11 @@ ImVec2 SceneView::draw(SceneDocument* doc, ImTextureID background, const nodo::F
     const ImVec2 cs = fonts.micro ? fonts.micro->CalcTextSizeA(13, FLT_MAX, 0, count) : ImGui::CalcTextSize(count);
     dl->AddText(fonts.micro, 13, {end.x - cs.x - 12, end.y - cs.y - 10}, ImGui::GetColorU32(nodo::color::muted), count);
     orientation(dl, view, {pos.x + 34, end.y - 34}, fonts);
+    if (!editable) {
+        auto frame = nodo::color::warning;
+        frame.w = 0.55f;
+        dl->AddRect({pos.x + 1, pos.y + 1}, {end.x - 1, end.y - 1}, ImGui::GetColorU32(frame), 0.0f, ImDrawFlags_None, 2.0f);
+    }
     dl->PopClipRect();
     return size;
 }

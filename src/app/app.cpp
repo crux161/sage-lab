@@ -9,8 +9,11 @@
 #include "backends/sage/sage_backend.hpp"
 #include "backends/sage/sage_scene.hpp"
 #include "backends/sage/sage_schema.hpp"
+#include "engine/play.hpp"
+#include "project/play_controller.hpp"
 #include "project/scene_document.hpp"
 #include "project/schema_document.hpp"
+#include "viewport/play_bar.hpp"
 #include "viewport/scene_panels.hpp"
 #include "viewport/scene_view.hpp"
 #include "ui/nodo.hpp"
@@ -172,6 +175,12 @@ class Editor {
     std::unique_ptr<SceneDocument> scene_;
     SceneView sceneView_;
     ScenePanels scenePanels_;
+    // E4 play-in-editor: a simulated copy of the open scene. While it exists the
+    // panels show it read-only; the edited scene_ is untouched until it stops.
+    std::unique_ptr<PlayController> play_;
+    PlayBar playBar_;
+    float pushSpeed_ = 3; // velocity change of an inspector push, m/s
+    PlayLaunch playLaunch_;
     bool inspectEntity_ = false, newScene_ = false, savePrompt_ = false, quit_ = false;
     char sceneName_[65] = "Main";
     std::function<void()> afterSave_;
@@ -341,6 +350,7 @@ class Editor {
     }
     void closeScene() {
         if (!scene_) return;
+        stopPlay();
         sceneView_.cancel(scene_.get());
         scene_.reset(); sceneView_.reset(); scenePanels_.reset();
         inspectEntity_ = false;
@@ -358,7 +368,81 @@ class Editor {
         }
         action();
     }
-    bool sceneEditable() const { return scene_ && !sceneView_.dragging() && !ImGui::IsAnyItemActive(); }
+    bool sceneEditable() const { return scene_ && !play_ && !sceneView_.dragging() && !ImGui::IsAnyItemActive(); }
+    // The document the scene panels show: the simulation while playing, else the edited scene.
+    SceneDocument* shownScene() { return play_ ? &play_->document() : scene_.get(); }
+    std::string playSupport() {
+        try { return scenes().playSupport(); } catch (const std::exception& e) { return e.what(); }
+    }
+    void startPlay() {
+        if (!scene_ || play_ || sceneView_.dragging() || ImGui::IsAnyItemActive()) return;
+        try {
+            // Play loads the scene as it stands, saved or not; the edit journal is not involved.
+            play_ = std::make_unique<PlayController>(scenes().play(scene_->world().serialize(), PlayOptions{}), *scene_);
+            scenePanels_.reset();
+            play_->play();
+            char rate[32];
+            std::snprintf(rate, sizeof(rate), "%.0f Hz", 1.0 / play_->session().fixedStep());
+            status_ = "Playing " + scene_->name() + " · " + play_->session().physicsBackend() + " physics at " + rate + " · edits are paused until you stop";
+        } catch (const std::exception& e) { play_.reset(); status_ = std::string("Cannot play this scene: ") + e.what(); }
+    }
+    void stopPlay() {
+        if (!play_) return;
+        const Guid selected = play_->document().selection();
+        const auto tick = play_->session().tick();
+        sceneView_.reset(); scenePanels_.reset();
+        play_.reset();
+        if (scene_) scene_->select(selected);
+        status_ = "Stopped at tick " + std::to_string(tick) + " · the scene is exactly as you left it";
+    }
+    void stepPlay(bool forward) {
+        if (!play_) return;
+        try { forward ? play_->stepForward() : play_->stepBack(); } catch (const std::exception& e) { status_ = e.what(); }
+    }
+    // Live state of the selected body while playing, and pushes that the recording replays.
+    void simulationPanel() {
+        auto& s = play_->session();
+        auto& doc = play_->document();
+        const Guid g = doc.selection();
+        if (g.null() || !doc.world().exists(g)) return;
+        struct Rule { ~Rule() { nodo::rule(); } } after;
+        nodo::eyebrow(fonts_, ("SIMULATION  ·  TICK " + std::to_string(s.tick())).c_str());
+        const auto body = doc.world().physics(g);
+        const auto motion = s.motion(g);
+        if (!body || !motion) { nodo::muted("Not simulated: only entities with a collider and a transform take part."); return; }
+        if (body->flags & PhysicsBody::Kinematic) { nodo::muted("Kinematic body: moved by code, never by forces."); return; }
+        if ((body->flags & PhysicsBody::Static) || !(body->mass > 0)) {
+            nodo::muted("Static body: it collides but never moves. Give it mass and clear Static (in edit mode) to simulate it.");
+            return;
+        }
+        const auto& v = motion->linear;
+        const auto& w = motion->angular;
+        ImGui::Text("Velocity  %.2f, %.2f, %.2f m/s  ·  %.2f m/s", double(v[0]), double(v[1]), double(v[2]), double(math::length(v)));
+        ImGui::Text("Spin  %.2f, %.2f, %.2f rad/s", double(w[0]), double(w[1]), double(w[2]));
+        nodo::muted(motion->sleeping ? "Asleep · at rest until something disturbs it" : "Awake");
+        nodo::eyebrow(fonts_, "PUSH");
+        ImGui::SetNextItemWidth(130);
+        ImGui::DragFloat("##push-speed", &pushSpeed_, 0.05f, 0.1f, 50.0f, "%.1f m/s");
+        pushSpeed_ = std::clamp(pushSpeed_, 0.1f, 50.0f);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("Velocity change of a push; the impulse is this times the body's mass");
+        ImGui::SameLine();
+        nodo::muted("velocity change");
+        const std::pair<const char*, math::Vec3> directions[] = {{"+X", {1, 0, 0}}, {"-X", {-1, 0, 0}}, {"+Z", {0, 0, 1}}, {"-Z", {0, 0, -1}}, {"Up", {0, 1, 0}}};
+        bool first = true;
+        for (const auto& [name, direction] : directions) {
+            if (!first) ImGui::SameLine(0, 4);
+            first = false;
+            if (!ImGui::Button(name, {std::max(36.0f, (ImGui::GetContentRegionAvail().x - 16) / 5), 0})) continue;
+            try {
+                const auto dropped = play_->push(g, direction * (pushSpeed_ * body->mass));
+                status_ = "Pushed " + doc.displayName(g) + " at tick " + std::to_string(s.tick()) + (play_->running() ? "" : " · takes effect on the next step") +
+                          (dropped ? " · discarded " + std::to_string(dropped) + " recorded ticks" : "");
+            } catch (const std::exception& e) { status_ = e.what(); }
+        }
+        if (play_->behindHead())
+            nodo::muted(("Pushing here discards the " + std::to_string(s.headTick() - s.tick()) + " recorded ticks after this one.").c_str());
+        else nodo::muted("Pushes are recorded: rewinding and replaying reproduces them exactly.");
+    }
     void undo() {
         if (auto* d = activeSchema()) {
             if (ImGui::IsAnyItemActive()) return;
@@ -543,7 +627,7 @@ class Editor {
         if (!scene_) return;
         if (r.add) addEntity(*r.add, r.addParent);
         if (r.remove) deleteSelection();
-        if (r.frame) sceneView_.frameSelection(*scene_);
+        if (r.frame) sceneView_.frameSelection(*shownScene());
     }
     void destroyThumbGpu(Thumb& t) {
         if (t.sdl) { SDL_DestroyTexture(t.sdl); t.sdl = nullptr; }
@@ -970,7 +1054,7 @@ class Editor {
                 ImGui::EndMenu();
             }
             if (ImGui::BeginMenu("Edit")) {
-                const bool editable = scene_ && !sceneView_.dragging();
+                const bool editable = scene_ && !play_ && !sceneView_.dragging();
                 if (auto* d = activeSchema()) {
                     if (ImGui::MenuItem(d->canUndo() ? ("Undo " + d->undoName()).c_str() : "Undo", "Cmd+Z", false, d->canUndo())) undo();
                     if (ImGui::MenuItem(d->canRedo() ? ("Redo " + d->redoName()).c_str() : "Redo", "Cmd+Shift+Z", false, d->canRedo())) redo();
@@ -993,14 +1077,33 @@ class Editor {
                 }
                 const bool selected = editable && !scene_->selection().null();
                 if (ImGui::MenuItem("Delete", "Delete", false, selected)) deleteSelection();
-                if (ImGui::MenuItem("Frame selection", "F", false, selected)) sceneView_.frameSelection(*scene_);
-                if (ImGui::MenuItem("Frame all", "Home", false, scene_ != nullptr)) sceneView_.frameAll(*scene_);
+                auto* shown = shownScene();
+                if (ImGui::MenuItem("Frame selection", "F", false, shown && !shown->selection().null())) sceneView_.frameSelection(*shown);
+                if (ImGui::MenuItem("Frame all", "Home", false, shown != nullptr)) sceneView_.frameAll(*shown);
                 ImGui::Separator();
                 const char* tools[] = {"Select", "Move", "Rotate", "Scale"};
                 const char* keys[] = {"Q", "W", "E", "R"};
                 for (int t = 0; t < 4; ++t)
                     if (ImGui::MenuItem(tools[t], keys[t], int(sceneView_.tool) == t, editable)) sceneView_.tool = Tool(t);
                 if (ImGui::MenuItem("Snap to grid", nullptr, sceneView_.snap.enabled)) sceneView_.snap.enabled = !sceneView_.snap.enabled;
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu("Play")) {
+                const bool canStart = scene_ && !play_ && !sceneView_.dragging() && playSupport().empty();
+                if (!play_) { if (ImGui::MenuItem("Play", "Cmd+P", false, canStart)) startPlay(); }
+                else if (ImGui::MenuItem(play_->running() ? "Pause" : "Play", "Cmd+P")) play_->toggle();
+                if (ImGui::MenuItem("Step forward", "Cmd+]", false, play_ != nullptr)) stepPlay(true);
+                if (ImGui::MenuItem("Step back", "Cmd+[", false, play_ && play_->session().tick() > play_->session().firstTick())) stepPlay(false);
+                if (ImGui::MenuItem("Resume from this tick", nullptr, false, play_ && play_->behindHead())) {
+                    const auto dropped = play_->resumeHere();
+                    status_ = "Resumed from tick " + std::to_string(play_->session().tick()) + " · discarded " + std::to_string(dropped) + " recorded ticks";
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Stop", "Cmd+Shift+P", false, play_ != nullptr)) stopPlay();
+                if (scene_ && !play_) {
+                    const auto why = playSupport();
+                    if (!why.empty()) { ImGui::Separator(); ImGui::TextDisabled("%s", why.c_str()); }
+                }
                 ImGui::EndMenu();
             }
             if (ImGui::BeginMenu("View")) {
@@ -1134,6 +1237,13 @@ class Editor {
                 commands.push_back({"Add empty entity",icon::Plus,28});
                 commands.push_back({"Add box",icon::Cube,29});
                 if (!scene_->selection().null()) commands.push_back({"Delete selected entity",icon::Trash,30});
+                if (!play_) commands.push_back({"Play scene",icon::Play,34});
+                else {
+                    commands.push_back({play_->running() ? "Pause simulation" : "Resume simulation", play_->running() ? icon::Pause : icon::Play, 35});
+                    commands.push_back({"Step simulation forward",icon::CaretRight,36});
+                    commands.push_back({"Step simulation back",icon::CaretLeft,37});
+                    commands.push_back({"Stop playing",icon::Stop,38});
+                }
             }
             std::string query(commandQuery_); std::transform(query.begin(), query.end(), query.begin(), [](unsigned char c) { return char(std::tolower(c)); });
             unsigned matches = 0;
@@ -1173,6 +1283,10 @@ class Editor {
                     else if (command.action == 31) { selectedAsset_ = command.asset; inspectEntity_ = false; focusInspector_ = true; }
                     else if (command.action == 32) saveActive();
                     else if (command.action == 33) saveAll();
+                    else if (command.action == 34) startPlay();
+                    else if (command.action == 35) { if (play_) play_->toggle(); }
+                    else if (command.action == 36 || command.action == 37) stepPlay(command.action == 36);
+                    else if (command.action == 38) stopPlay();
                     else {
                         const char* panels[] = {pane::viewport.c_str(), pane::scene.c_str(), pane::inspector.c_str(), pane::assets.c_str(), pane::activity.c_str()};
                         ImGui::SetWindowFocus(panels[command.action - 3]);
@@ -1215,6 +1329,10 @@ class Editor {
         ImGui::End();
     }
     void ui() {
+        if (play_) {
+            try { play_->update(ImGui::GetIO().DeltaTime); }
+            catch (const std::exception& e) { status_ = std::string("Simulation paused: ") + e.what(); }
+        }
         header();
         ImGuiID dock = ImGui::GetID("MochibuDock"); layout(dock); ImGui::DockSpaceOverViewport(dock);
         if (focusAssets_ && ImGui::FindWindowByName(pane::assets.c_str())) {
@@ -1230,7 +1348,7 @@ class Editor {
         ImGui::Begin(pane::scene.c_str());
         if (scene_) {
             nodo::eyebrow(fonts_, ("SCENE / " + scene_->name() + (scene_->dirty() ? "  ·  UNSAVED" : "")).c_str());
-            if (scenePanels_.outliner(*scene_, fonts_, requests, status_)) inspectEntity_ = true;
+            if (scenePanels_.outliner(*shownScene(), fonts_, requests, status_)) inspectEntity_ = true;
         } else {
             nodo::eyebrow(fonts_, "SCENE COLLECTION"); nodo::rule();
             const float left = nodo::empty(fonts_, icon::TreeStructure, "No scene open",
@@ -1247,8 +1365,9 @@ class Editor {
         if(project_)for(auto& a:project_->assets)if(a.id==selectedAsset_)selected=&a;
         ImGui::Begin(pane::inspector.c_str());
         if (scene_ && inspectEntity_) {
-            nodo::eyebrow(fonts_, "ENTITY"); nodo::rule();
-            scenePanels_.inspector(*scene_, fonts_, requests, status_, schemas());
+            nodo::eyebrow(fonts_, play_ ? "ENTITY  ·  LIVE" : "ENTITY"); nodo::rule();
+            if (play_) simulationPanel(); // live state first: it is what play is for
+            scenePanels_.inspector(*shownScene(), fonts_, requests, status_, schemas());
         } else if (selected && selected->kind == "schema") {
             schemaInspector(*selected);
         } else {
@@ -1280,12 +1399,19 @@ class Editor {
             ImGui::Spacing(); ImGui::SetCursorPosX(left);
             if (nodo::button(icon::Package, "Choose engine SDK", "Open engine preferences", true)) showPreferences(0);
         } else {
-            nodo::eyebrow(fonts_, scene_ ? ("SCENE / " + scene_->name() + (scene_->dirty() ? "  ·  UNSAVED" : "")).c_str() : "SCENE / NONE OPEN");
-            const Guid before = scene_ ? scene_->selection() : Guid{};
-            const ImVec2 size = sceneView_.draw(scene_.get(), backend_ ? textures_[0] : ImTextureID{}, fonts_, status_);
+            const std::string title = scene_ ? "SCENE / " + scene_->name() + (play_ ? "  ·  PLAYING" : scene_->dirty() ? "  ·  UNSAVED" : "") : "SCENE / NONE OPEN";
+            nodo::eyebrow(fonts_, title.c_str());
+            SceneDocument* shown = shownScene();
+            const Guid before = shown ? shown->selection() : Guid{};
+            const ImVec2 size = sceneView_.draw(shown, backend_ ? textures_[0] : ImTextureID{}, fonts_, status_, scene_ ? PlayBar::height() : 0);
             if (backend_) sizes_[0] = size;
-            if (scene_ && scene_->selection() != before) inspectEntity_ = true;
+            if (shown && shown->selection() != before) inspectEntity_ = true;
             if (scene_ && sceneView_.takeDeleteRequest()) deleteSelection();
+            if (scene_) {
+                const auto actions = playBar_.draw(play_.get(), playSupport(), !sceneView_.dragging(), fonts_, status_);
+                if (actions.start) startPlay();
+                if (actions.stop) stopPlay();
+            }
         }
         ImGui::End();
         {
@@ -1436,10 +1562,10 @@ class Editor {
 
 public:
     Editor(Registry& registry, bool preferences, fs::path initialProject, std::string initialScene, fs::path screenshot, int width, int height,
-           std::string initialAsset, std::string initialEntity)
+           std::string initialAsset, std::string initialEntity, PlayLaunch playLaunch)
         : registry_(registry), preferences_(preferences), preferencesFocus_(preferences),
           initialProject_(std::move(initialProject)), screenshotPath_(std::move(screenshot)), initialScene_(std::move(initialScene)),
-          initialAsset_(std::move(initialAsset)), initialEntity_(std::move(initialEntity)),
+          initialAsset_(std::move(initialAsset)), initialEntity_(std::move(initialEntity)), playLaunch_(playLaunch),
           windowWidth_(width), windowHeight_(height) {
         std::strncpy(hostTarget_, hostTriple().c_str(), sizeof(hostTarget_) - 1);
     }
@@ -1480,6 +1606,25 @@ public:
             if (found == entities.end()) throw std::runtime_error("Scene " + scene_->name() + " has no entity labelled " + initialEntity_);
             scene_->select(*found); inspectEntity_ = true; focusInspector_ = true;
         }
+        if (playLaunch_.ticks >= 0) {
+            if (!scene_) throw std::runtime_error("--play needs an open scene; pass --scene too");
+            const auto why = playSupport();
+            if (!why.empty()) throw std::runtime_error(why);
+            startPlay();
+            if (!play_) throw std::runtime_error(status_);
+            play_->pause();
+            for (int64_t t = 0; t < playLaunch_.ticks; ++t) {
+                if (playLaunch_.pushTick == int64_t(play_->session().tick())) {
+                    const Guid g = play_->document().selection();
+                    const auto body = play_->document().world().physics(g);
+                    if (g.null() || !body) throw std::runtime_error("--push needs --entity to select a dynamic body");
+                    play_->push(g, playLaunch_.push * body->mass);
+                }
+                play_->stepForward();
+            }
+            if (playLaunch_.seek >= 0) play_->seek(uint64_t(playLaunch_.seek));
+            status_ = "Played " + std::to_string(playLaunch_.ticks) + " ticks" + (playLaunch_.seek >= 0 ? " · showing tick " + std::to_string(playLaunch_.seek) : "");
+        }
         if (!initialAsset_.empty()) {
             if (!project_) throw std::runtime_error("--asset needs a project; pass --project too");
             auto asset = std::find_if(project_->assets.begin(), project_->assets.end(),
@@ -1514,6 +1659,12 @@ public:
                     if(event.key.key==SDLK_Z) { if(shift) redo(); else undo(); }
                     if(event.key.key==SDLK_Y) redo();
                     if(event.key.key==SDLK_S && !event.key.repeat) saveActive();
+                }
+                if (command && scene_ && !ImGui::GetTopMostPopupModal()) {
+                    const bool shift = event.key.mod & SDL_KMOD_SHIFT;
+                    if (event.key.key == SDLK_P && !event.key.repeat) { if (shift) stopPlay(); else if (play_) play_->toggle(); else startPlay(); }
+                    if (event.key.key == SDLK_RIGHTBRACKET) stepPlay(true);
+                    if (event.key.key == SDLK_LEFTBRACKET) stepPlay(false);
                 }
                 if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_COMMA && (event.key.mod & (SDL_KMOD_GUI | SDL_KMOD_CTRL))) showPreferences();
                 if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_K && (event.key.mod & (SDL_KMOD_GUI | SDL_KMOD_CTRL))) showCommands();
@@ -1595,7 +1746,7 @@ public:
 };
 }
 int runEditor(Registry& registry, int frameLimit, bool preferences, const fs::path& project, const std::string& scene,
-              const fs::path& screenshot, int width, int height, const std::string& asset, const std::string& entity) {
-    return Editor(registry, preferences, project, scene, screenshot, width, height, asset, entity).run(frameLimit);
+              const fs::path& screenshot, int width, int height, const std::string& asset, const std::string& entity, const PlayLaunch& play) {
+    return Editor(registry, preferences, project, scene, screenshot, width, height, asset, entity, play).run(frameLimit);
 }
 }
