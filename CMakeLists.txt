@@ -37,13 +37,16 @@ find_package(Threads REQUIRED)
 
 add_library(sagelab_core STATIC
     src/core/json.cpp
+    src/project/project.cpp
+    src/asset_browser/thumbnail.cpp
     src/engine/registry.cpp
 )
 target_include_directories(sagelab_core PUBLIC src)
+target_include_directories(sagelab_core PRIVATE third_party/stb)
 target_compile_features(sagelab_core PUBLIC cxx_std_17)
 target_link_libraries(sagelab_core PUBLIC json-c::json-c OpenSSL::Crypto LibArchive::LibArchive)
 
-add_library(sagelab_sage_backend STATIC src/backends/sage/sage_backend.cpp)
+add_library(sagelab_sage_backend STATIC src/backends/sage/sage_backend.cpp src/build/build.cpp)
 target_link_libraries(sagelab_sage_backend PUBLIC sagelab_core SDL3::SDL3)
 
 add_executable(sage-lab src/app/main.cpp src/app/app.cpp src/ui/nodo.cpp)

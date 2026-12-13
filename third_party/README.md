@@ -12,6 +12,7 @@ externally as versioned release artifacts.
 | --- | --- | --- | --- | --- | --- | --- |
 | `imgui/` | <https://github.com/ocornut/imgui> | `144727fad6ded3055d388dadc4072c9c25ee1891` (`v1.93.1-docking`) | `docking` | MIT | `imgui/LICENSE.txt` | Desktop UI (`sagelab_imgui`) |
 | `SDL/` | <https://github.com/libsdl-org/SDL> | `4efb4a0d95e8187a77f2574d197e6843e483c5bf` (`release-3.4.22`) | `release-3.4.x` | zlib | `SDL/LICENSE.txt` | Windowing, input, native file dialogs (`SDL3::SDL3`) |
+| `stb/` | <https://github.com/nothings/stb> | `6b5799bae8a1fe3792691ef4b72ae26434c3e799` | `master` | MIT (dual MIT/public-domain; MIT chosen) | `stb/LICENSE` | Image decoding for asset thumbnails (`sagelab_core`) |
 
 ## Notes
 
@@ -24,6 +25,10 @@ externally as versioned release artifacts.
   built with tests and examples disabled by default. Set
   `-DSAGELAB_USE_SYSTEM_SDL3=ON` to link against a preinstalled system SDL3
   package instead of building from the submodule.
+- **`stb/`** is used only through `stb_image.h`, compiled once in
+  `src/asset_browser/thumbnail.cpp` (`STB_IMAGE_IMPLEMENTATION`,
+  `STBI_NO_STDIO`). It decodes user texture sources for asset-browser
+  thumbnails; no other stb header is consumed.
 
 ## System dependencies
 

@@ -19,11 +19,13 @@ The exact same Settings / Preferences ingestion & inspection model applies to
 cross-toolchains via `NIMBUS-SDK.json` / `versions.json`), enabling project
 builds and exports across desktop and custom target platforms.
 
-> **Status:** E0 is implemented and locally validated on macOS: docking app,
-> SDK/toolchain Preferences, verified ZIP import, dynamic engine/build-library
-> loading, and two shared-device Vulkan viewports. Published-SDK CI is wired
-> through a URL + SHA-256 workflow dispatch; a hosted run still needs a published
-> pack. See [E0](docs/E0.md), [editor direction](docs/EDITOR_DIRECTION.md), and
+> **Status:** E0 and E1 are implemented and locally validated on macOS: docking
+> app, SDK/toolchain Preferences, verified ZIP import, dynamic engine/build-library
+> loading, two shared-device Vulkan viewports, `.sagelab` projects, an asset
+> browser with source thumbnails, and dependency-tracked incremental asset
+> builds. Published-SDK CI is wired through a URL + SHA-256 workflow dispatch;
+> a hosted run still needs a published pack. See [E0](docs/E0.md),
+> [E1](docs/E1.md), [editor direction](docs/EDITOR_DIRECTION.md), and
 > [SEED.md](SEED.md).
 
 The authoring direction combines Flax-inspired game-making workflows with
@@ -151,6 +153,12 @@ engine, toolchain and dock layout. **View → Reset workspace** restores the
 initial workspace. Toolchains can be registered from installed NIMBUS/KUMO
 directories, a `sagelab-toolchain.json` folder, or explicit host compiler paths.
 
+Create a project with **File → New project…** (`Cmd+N`), import sources with
+**Import asset…**, and cook them with **Build assets** (`Cmd+B`). The
+`.sagelab` manifest pins the selected engine SDK and toolchain, and builds
+rebuild only the chunks whose sources changed. Headless check:
+`sage-lab --build-assets /path/to/project.sagelab` — see [E1 notes](docs/E1.md).
+
 For a runtime check against an external packaged artifact:
 
 ```sh
@@ -176,7 +184,7 @@ Useful CMake options:
 Detailed exit criteria live in [SEED.md](SEED.md) (§8):
 
 - **E0 — Implemented; published-artifact CI run pending:** SDL3 + ImGui docking window, SDK/toolchain Preferences, verified ZIP import, persistent multi-version registry, dynamic SAGE and build-library loading, two cleared Vulkan viewports, importer regressions and a published-SDK CI workflow.
-- **E1 — Project model & asset browser:** `.sagelab` manifest (pinning engine SDK & toolchain IDs), asset database, incremental asset rebuilds via dynamic `libsage_pack_shared`, import flow.
+- **E1 — Implemented and locally validated:** `.sagelab` manifest (pinning engine SDK & toolchain IDs), asset database with source thumbnails, incremental asset rebuilds via dynamic `libsage_pack_shared`, import flow.
 - **E2 — Scene viewport, selection, gizmos & undo:** Stable GUID selection, transform gizmos, grid/snap, deterministic command journal.
 - **E3 — Reflective inspector:** Schema-driven property panels generated from engine reflection metadata.
 - **E4 — Play-in-editor & deterministic timeline:** In-process play/pause/stop, hot-reload, replay scrubbing.
