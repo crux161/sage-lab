@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "engine/scene.hpp"
+#include "input/game_input.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <string>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 // Play-in-editor vocabulary. A play session simulates a private copy of a
@@ -48,8 +49,11 @@ public:
     virtual double fixedStep() const = 0;     // seconds per tick
     virtual uint32_t historyTicks() const = 0; // effective history; may be below the requested one
     virtual uint32_t keyframeInterval() const = 0;
-    // One tick forward: replays the recording behind the head, simulates a new tick at it.
-    virtual void advance() = 0;
+    // One tick forward: new ticks consume this packet. Behind the head, live
+    // input is ignored and the recorded packet is restored/replayed instead.
+    virtual void advance(const GameInput &input = {}) = 0;
+    // Input applied to the transition ending at tick(); restored by seek().
+    virtual GameInput lastInput() const = 0;
     // Shows the recorded state at `tick` (firstTick() <= tick <= headTick()).
     virtual void seek(uint64_t tick) = 0;
     // Discards the recording after tick(), which becomes the head. Returns the ticks discarded.

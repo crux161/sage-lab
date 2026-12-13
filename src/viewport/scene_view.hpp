@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include "imgui.h"
+#include "input/game_input.hpp"
 #include "project/scene_document.hpp"
 #include "ui/nodo.hpp"
 #include "viewport/gizmo.hpp"
-#include "imgui.h"
 #include <map>
 #include <optional>
 #include <string>
@@ -18,6 +19,8 @@ public:
     Camera camera;
     Tool tool = Tool::Move;
     Snap snap;
+    bool gameInputCaptured = false;
+    InputRect inputBounds;
     // Draws into the current window, leaving `footer` points below the canvas;
     // returns the canvas size in points. Read-only documents get no gizmo.
     ImVec2 draw(SceneDocument* doc, ImTextureID background, const nodo::Fonts& fonts, std::string& status, float footer = 0);

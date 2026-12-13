@@ -35,7 +35,7 @@ struct ReplayLog;
 struct SimState {
     World* world;          // required
     PhysicsWorld* physics; // optional
-    void* script;          // SageScriptVm*, unused by the editor
+    void* script;          // SageScriptVm*, optionally owned by the play session
     void* sequencer;       // SageSequencer*, unused by the editor
     void* sky;             // SageSky*, unused by the editor
     Input currentInput;

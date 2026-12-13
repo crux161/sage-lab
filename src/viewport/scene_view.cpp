@@ -259,18 +259,19 @@ ImVec2 SceneView::draw(SceneDocument* doc, ImTextureID background, const nodo::F
     size.y -= footer;
     size.x = std::max(size.x, 1.0f); size.y = std::max(size.y, 1.0f);
     const ImVec2 end{pos.x + size.x, pos.y + size.y};
+    inputBounds = {pos.x, pos.y, size.x, size.y};
     ImDrawList* dl = ImGui::GetWindowDrawList();
     if (background) dl->AddImage(background, pos, end);
     else dl->AddRectFilled(pos, end, ImGui::GetColorU32(nodo::color::canvas));
     ImGui::InvisibleButton("##scene-canvas", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle | ImGuiButtonFlags_MouseButtonRight);
     const bool hovered = ImGui::IsItemHovered(), active = ImGui::IsItemActive();
     const bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
-    const bool leftClicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
+    const bool leftClicked = !gameInputCaptured && ImGui::IsItemClicked(ImGuiMouseButton_Left);
     dl->PushClipRect(pos, end, true);
     const ImVec2 mouse = io.MousePos;
 
     // Camera: middle drag or Alt+left drag orbits; add Shift to pan; the wheel zooms.
-    if (active && !drag_) {
+    if (!gameInputCaptured && active && !drag_) {
         const bool navigate = ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0) || (io.KeyAlt && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0));
         if (navigate && io.KeyShift) {
             const View now(camera, pos.x, pos.y, size.x, size.y);
@@ -278,7 +279,7 @@ ImVec2 SceneView::draw(SceneDocument* doc, ImTextureID background, const nodo::F
             camera.target = camera.target - now.right() * (io.MouseDelta.x * pixel) + now.up() * (io.MouseDelta.y * pixel);
         } else if (navigate) camera.orbit(io.MouseDelta.x * 0.008f, io.MouseDelta.y * 0.008f);
     }
-    if (hovered && !drag_) {
+    if (!gameInputCaptured && hovered && !drag_) {
         if (io.MouseWheel != 0) camera.zoom(io.MouseWheel);
         if (io.MouseWheelH != 0) camera.orbit(-io.MouseWheelH * 0.05f, 0);
     }
@@ -298,7 +299,8 @@ ImVec2 SceneView::draw(SceneDocument* doc, ImTextureID background, const nodo::F
     const Item* selected = nullptr;
     for (const auto& item : items_) if (item.guid == doc->selection()) selected = &item;
 
-    if (!io.WantTextInput && (hovered || focused) && !drag_ && io.KeyMods == ImGuiMod_None) {
+    if (!gameInputCaptured && !io.WantTextInput && (hovered || focused) && !drag_ &&
+        io.KeyMods == ImGuiMod_None) {
         if (ImGui::IsKeyPressed(ImGuiKey_Q, false)) tool = Tool::Select;
         if (ImGui::IsKeyPressed(ImGuiKey_W, false)) tool = Tool::Move;
         if (ImGui::IsKeyPressed(ImGuiKey_E, false)) tool = Tool::Rotate;
@@ -362,6 +364,8 @@ ImVec2 SceneView::draw(SceneDocument* doc, ImTextureID background, const nodo::F
     else if (snap.enabled) std::snprintf(overlay, sizeof(overlay), "%s  ·  snap %.2f m / %.0f° / %.2f", toolName, double(snap.move), double(snap.rotateDegrees), double(snap.scale));
     else if (!editable) std::snprintf(overlay, sizeof(overlay), "Playing  ·  read-only");
     else std::snprintf(overlay, sizeof(overlay), "%s", toolName);
+    if (gameInputCaptured)
+        std::snprintf(overlay, sizeof(overlay), "GAME INPUT  ·  ESC to release");
     dl->AddText(fonts.micro, 13, {pos.x + 12, pos.y + 10}, ImGui::GetColorU32(nodo::color::muted), overlay);
     char count[48];
     std::snprintf(count, sizeof(count), "%zu entities", items_.size());

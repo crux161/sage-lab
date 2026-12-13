@@ -111,9 +111,9 @@ ring and instanced submissions are future performance upgrades.
 
 ## Verification
 
-The normal configured suite passes **15/15**, including the optional desktop
-integration test. The same **15/15** pass with AddressSanitizer and
-UndefinedBehaviorSanitizer enabled.
+At E4b, the configured suite passed **15/15**, including the optional desktop
+integration test, in normal and AddressSanitizer/UndefinedBehaviorSanitizer
+builds. [E4c](E4C.md) extends this coverage to game input.
 The 13 reconciled suites still cover SDK ingestion, viewports, projects,
 thumbnails, scene/journal behavior, reflection and replay. Added coverage includes:
 
@@ -149,8 +149,9 @@ published pack and was not triggered.
 
 ## Remaining work
 
-- Game-input capture/forwarding and recorded input playback. Current replay
-  input remains neutral; scripts can use `tick()` and the host's physics native.
+- Game-input capture/forwarding and recorded playback landed in [E4c](E4C.md).
+  That follow-up also wraps the last applied input in Lab keyframes because
+  the SDK's composite simulation snapshot does not include it.
 - Imported meshes, asset GUID bindings/material slots, textures and the complete
   material renderer; these connect to E5's asset/material authoring work.
 - Live structural edits/spawning and arbitrary component mutations while playing,

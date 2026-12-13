@@ -2,11 +2,12 @@
 #include "app.hpp"
 #include "asset_browser/thumbnail.hpp"
 #include "backends/sage/sage_backend.hpp"
+#include "backends/sage/sage_render.hpp"
 #include "backends/sage/sage_scene.hpp"
 #include "backends/sage/sage_schema.hpp"
 #include "build/build.hpp"
 #include "engine/play.hpp"
-#include "backends/sage/sage_render.hpp"
+#include "game_input.hpp"
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
@@ -194,6 +195,8 @@ class Editor {
     // panels show it read-only; the edited scene_ is untouched until it stops.
     std::unique_ptr<PlayController> play_;
     PlayBar playBar_;
+    GameInputCapture gameInput_;
+    bool inputCaptureCooldown_ = false;
     float pushSpeed_ = 3; // velocity change of an inspector push, m/s
     PlayLaunch playLaunch_;
     bool inspectEntity_ = false, newScene_ = false, savePrompt_ = false, quit_ = false;
@@ -233,6 +236,7 @@ class Editor {
         schemaRuntimeError_.clear();
     }
     void closeWindow() {
+        releaseGameInput();
         if (backend_) backend_->waitIdle();
         destroyThumbGpu(sceneImage_);
         for (auto &entry : thumbs_)
@@ -406,6 +410,49 @@ class Editor {
     std::string playSupport() {
         try { return scenes().playSupport(); } catch (const std::exception& e) { return e.what(); }
     }
+    void releaseGameInput() {
+        if (gameInput_.active()) {
+            gameInput_.release();
+            inputCaptureCooldown_ = true;
+            if (ImGui::GetCurrentContext()) {
+                ImGui::GetIO().ClearInputKeys();
+                ImGui::GetIO().ClearInputMouse();
+            }
+        }
+        sceneView_.gameInputCaptured = false;
+    }
+    void captureGameInput() {
+        if (!play_ || !play_->running() || play_->behindHead() || inputCaptureCooldown_)
+            return;
+        try {
+            gameInput_.start(window_, sceneView_.inputBounds);
+            sceneView_.gameInputCaptured = true;
+            ImGui::GetIO().ClearInputKeys();
+            ImGui::GetIO().ClearInputMouse();
+            status_ = "Game input captured · Escape or click outside the scene to return to editor controls";
+        } catch (const std::exception &e) {
+            status_ = e.what();
+        }
+    }
+    void gameInputControls() {
+        if (!play_)
+            return;
+        const bool active = gameInput_.active();
+        ImGui::BeginDisabled(inputCaptureCooldown_ || (!active && (!play_->running() || play_->behindHead() ||
+                                                                   sceneView_.inputBounds.width <= 0)));
+        if (ImGui::Button(active ? "Release input###game-input" : "Capture game input###game-input")) {
+            if (active)
+                releaseGameInput();
+            else
+                captureGameInput();
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Cmd/Ctrl+Enter captures input while simulating at the recording head. Replay "
+                              "uses recorded input. Escape releases capture.");
+        if (active)
+            ImGui::TextDisabled("GAME INPUT · Escape to release");
+    }
     void startPlay() {
         if (!scene_ || play_ || sceneView_.dragging() || ImGui::IsAnyItemActive()) return;
         try {
@@ -431,6 +478,7 @@ class Editor {
         } catch (const std::exception& e) { play_.reset(); status_ = std::string("Cannot play this scene: ") + e.what(); }
     }
     void stopPlay() {
+        releaseGameInput();
         if (!play_) return;
         const Guid selected = play_->document().selection();
         const auto tick = play_->session().tick();
@@ -1031,8 +1079,8 @@ class Editor {
                 try {
                     auto *asset = findAsset(change.asset);
                     auto path = project_->sourcePath(*asset);
-                    play_->session().reloadScript({readText(path), asset->name, "main"});
-                    play_->document().simulated();
+                    play_->reloadScript({readText(path), asset->name, "main"});
+                    releaseGameInput();
                     liveMessage("Reloaded " + asset->name +
                                 " · globals preserved · new replay epoch at tick " +
                                 std::to_string(play_->session().tick()));
@@ -1613,11 +1661,21 @@ class Editor {
         }
         ImGui::End();
     }
-    void ui() {
+    void advancePlay(double seconds) {
+        if (gameInput_.active() && (!play_ || !play_->running() || play_->behindHead() || preferences_ ||
+                                    ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)))
+            releaseGameInput();
         if (play_) {
-            try { play_->update(ImGui::GetIO().DeltaTime); }
-            catch (const std::exception& e) { status_ = std::string("Simulation paused: ") + e.what(); }
+            play_->submitInput(gameInput_.sample());
+            try {
+                play_->update(seconds);
+            } catch (const std::exception &e) {
+                status_ = std::string("Simulation paused: ") + e.what();
+                releaseGameInput();
+            }
         }
+    }
+    void ui() {
         header();
         ImGuiID dock = ImGui::GetID("MochibuDock"); layout(dock); ImGui::DockSpaceOverViewport(dock);
         if (focusAssets_ && ImGui::FindWindowByName(pane::assets.c_str())) {
@@ -1632,6 +1690,7 @@ class Editor {
         ScenePanels::Requests requests;
         ImGui::Begin(pane::scene.c_str());
         liveControls();
+        gameInputControls();
         if (scene_) {
             nodo::eyebrow(fonts_, ("SCENE / " + scene_->name() + (scene_->dirty() ? "  ·  UNSAVED" : "")).c_str());
             if (scenePanels_.outliner(*shownScene(), fonts_, requests, status_)) inspectEntity_ = true;
@@ -1678,38 +1737,54 @@ class Editor {
         } else nodo::empty(fonts_, icon::SlidersHorizontal, "Nothing selected", "Select an asset to inspect its source and dependencies.", 220);
         }
         ImGui::End();
-        ImGui::Begin(pane::viewport.c_str());
-        if (!backend_ && !project_) {
-            nodo::eyebrow(fonts_, "SCENE / NONE OPEN");
-            const float left = nodo::empty(fonts_, icon::Cube, "Start with an engine", "Choose a SAGE SDK to open the scene view.", 285);
-            ImGui::Spacing(); ImGui::SetCursorPosX(left);
-            if (nodo::button(icon::Package, "Choose engine SDK", "Open engine preferences", true)) showPreferences(0);
-        } else {
-            const std::string title =
-                scene_ ? "SCENE / " + scene_->name() +
-                             (shaded_ && (!backend_ || !backend_->sceneSupport().empty()) ? "  ·  INK PROXIES"
-                                                                                          : "") +
-                             (play_             ? "  ·  PLAYING"
-                              : scene_->dirty() ? "  ·  UNSAVED"
-                                                : "")
-                       : "SCENE / NONE OPEN";
-            nodo::eyebrow(fonts_, title.c_str());
-            SceneDocument* shown = shownScene();
-            const Guid before = shown ? shown->selection() : Guid{};
-            const ImVec2 size = sceneView_.draw(shown,
-                                                shown && shaded_ && sceneImage_.texture &&
-                                                        (!backend_ || !backend_->sceneSupport().empty())
-                                                    ? sceneImage_.texture
-                                                : backend_ ? textures_[0]
-                                                           : ImTextureID{},
-                                                fonts_, status_, scene_ ? PlayBar::height() : 0);
-            sizes_[0] = size;
-            if (shown && shown->selection() != before) inspectEntity_ = true;
-            if (scene_ && sceneView_.takeDeleteRequest()) deleteSelection();
-            if (scene_) {
-                const auto actions = playBar_.draw(play_.get(), playSupport(), !sceneView_.dragging(), fonts_, status_);
-                if (actions.start) startPlay();
-                if (actions.stop) stopPlay();
+        const bool sceneVisible = ImGui::Begin(pane::viewport.c_str());
+        if (!sceneVisible) {
+            releaseGameInput();
+            sceneView_.inputBounds = {};
+        }
+        if (sceneVisible) {
+            if (!backend_ && !project_) {
+                nodo::eyebrow(fonts_, "SCENE / NONE OPEN");
+                const float left = nodo::empty(fonts_, icon::Cube, "Start with an engine",
+                                               "Choose a SAGE SDK to open the scene view.", 285);
+                ImGui::Spacing();
+                ImGui::SetCursorPosX(left);
+                if (nodo::button(icon::Package, "Choose engine SDK", "Open engine preferences", true))
+                    showPreferences(0);
+            } else {
+                const std::string title =
+                    scene_ ? "SCENE / " + scene_->name() +
+                                 (shaded_ && (!backend_ || !backend_->sceneSupport().empty())
+                                      ? "  ·  INK PROXIES"
+                                      : "") +
+                                 (play_             ? "  ·  PLAYING"
+                                  : scene_->dirty() ? "  ·  UNSAVED"
+                                                    : "")
+                           : "SCENE / NONE OPEN";
+                nodo::eyebrow(fonts_, title.c_str());
+                SceneDocument *shown = shownScene();
+                const Guid before = shown ? shown->selection() : Guid{};
+                const ImVec2 size = sceneView_.draw(shown,
+                                                    shown && shaded_ && sceneImage_.texture &&
+                                                            (!backend_ || !backend_->sceneSupport().empty())
+                                                        ? sceneImage_.texture
+                                                    : backend_ ? textures_[0]
+                                                               : ImTextureID{},
+                                                    fonts_, status_, scene_ ? PlayBar::height() : 0);
+                sizes_[0] = size;
+                gameInput_.setBounds(sceneView_.inputBounds);
+                if (shown && shown->selection() != before)
+                    inspectEntity_ = true;
+                if (scene_ && sceneView_.takeDeleteRequest())
+                    deleteSelection();
+                if (scene_) {
+                    const auto actions =
+                        playBar_.draw(play_.get(), playSupport(), !sceneView_.dragging(), fonts_, status_);
+                    if (actions.start)
+                        startPlay();
+                    if (actions.stop)
+                        stopPlay();
+                }
             }
         }
         ImGui::End();
@@ -1886,7 +1961,8 @@ public:
         SDL_Quit();
     }
     int run(int frameLimit) {
-        if (!SDL_Init(SDL_INIT_VIDEO)) throw std::runtime_error(SDL_GetError());
+        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
+            throw std::runtime_error(SDL_GetError());
         SDL_SetAppMetadata("Mochi Club powered by SAGE·Lab", "0.0.1", "club.mochibu.sagelab");
         IMGUI_CHECKVERSION(); ImGui::CreateContext(); auto& io = ImGui::GetIO();
         io.ConfigFlags |= ImGuiConfigFlags_DockingEnable | ImGuiConfigFlags_NavEnableKeyboard;
@@ -1949,13 +2025,25 @@ public:
             }
         }
         quit_ = false;
+        uint64_t playClock = SDL_GetTicksNS();
         while (!quit_ && (!frameLimit || rendered_ < unsigned(frameLimit))) {
             poll();
             if (!screenshotPath_.empty() && backend_) throw std::runtime_error("Screenshots need the SDK-free workspace; unload the engine first");
             if (applyTheme_) { nodo::apply(compact_); applyTheme_ = false; }
             SDL_Event event;
             while (SDL_PollEvent(&event)) {
-                ImGui_ImplSDL3_ProcessEvent(&event);
+                const bool wasCaptured = gameInput_.active();
+                const bool gameOwned = gameInput_.event(event);
+                if (wasCaptured && !gameInput_.active()) {
+                    inputCaptureCooldown_ = true;
+                    sceneView_.gameInputCaptured = false;
+                    ImGui::GetIO().ClearInputKeys();
+                    ImGui::GetIO().ClearInputMouse();
+                }
+                if (!gameOwned || event.type == SDL_EVENT_MOUSE_MOTION)
+                    ImGui_ImplSDL3_ProcessEvent(&event);
+                if (gameOwned)
+                    continue;
                 if (event.type == SDL_EVENT_QUIT || (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window_)))
                     guard([this] { quit_ = true; }, true);
                 if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) refreshSchemas();
@@ -1974,6 +2062,8 @@ public:
                 }
                 if (command && scene_ && !ImGui::GetTopMostPopupModal()) {
                     const bool shift = event.key.mod & SDL_KMOD_SHIFT;
+                    if (event.key.key == SDLK_RETURN && !event.key.repeat)
+                        captureGameInput();
                     if (event.key.key == SDLK_P && !event.key.repeat) { if (shift) stopPlay(); else if (play_) play_->toggle(); else startPlay(); }
                     if (event.key.key == SDLK_RIGHTBRACKET) stepPlay(true);
                     if (event.key.key == SDLK_LEFTBRACKET) stepPlay(false);
@@ -1982,6 +2072,9 @@ public:
                 if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_K && (event.key.mod & (SDL_KMOD_GUI | SDL_KMOD_CTRL))) showCommands();
             }
             if (quit_) break;
+            auto now = SDL_GetTicksNS();
+            advancePlay(double(now - playClock) / 1e9);
+            playClock = now;
             int width, height; SDL_GetWindowSizeInPixels(window_, &width, &height);
             if (width <= 0 || height <= 0 || (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)) { SDL_Delay(20); continue; }
             collectRetiredThumbs();
@@ -2053,6 +2146,8 @@ public:
                 }
                 SDL_RenderPresent(renderer_);
             }
+            if (inputCaptureCooldown_ && !gameInput_.active() && SDL_GetMouseState(nullptr, nullptr) == 0)
+                inputCaptureCooldown_ = false;
             ++rendered_;
             if (rendered_ == 1)
                 std::cout << "Mochi Club: ready"

@@ -38,6 +38,7 @@ find_package(Threads REQUIRED)
 
 add_library(sagelab_core STATIC
     src/core/json.cpp
+    src/input/game_input.cpp
     src/project/project.cpp
     src/project/journal.cpp
     src/project/play_controller.cpp
@@ -69,6 +70,7 @@ target_link_libraries(sagelab_sage_backend PUBLIC sagelab_core SDL3::SDL3)
 
 add_executable(sage-lab
     src/app/main.cpp
+    src/app/game_input.cpp
     src/app/app.cpp
     src/ui/nodo.cpp
     src/viewport/scene_view.cpp

@@ -69,3 +69,12 @@ if(SAGELAB_TEST_EDITOR_GUI AND SAGELAB_TEST_SAGE_SDK_ZIP)
         "$<TARGET_FILE:sagelab_live_test>" "${SAGELAB_TEST_SAGE_SDK_ZIP}")
     set_tests_properties(editor_live_reload PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
+
+add_executable(sagelab_input_test test_input.cpp ../src/app/game_input.cpp)
+target_link_libraries(sagelab_input_test PRIVATE sagelab_sage_backend)
+add_test(NAME input_regressions COMMAND sagelab_input_test)
+
+if(SAGELAB_TEST_SAGE_SDK_ZIP)
+    add_test(NAME input_sdk_forwarding COMMAND sagelab_input_test "${SAGELAB_TEST_SAGE_SDK_ZIP}")
+    set_tests_properties(input_sdk_forwarding PROPERTIES TIMEOUT 120)
+endif()

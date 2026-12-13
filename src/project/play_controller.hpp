@@ -13,14 +13,17 @@ namespace lab {
 // so rewinding to watch something again loses nothing. Only resumeHere() and
 // push() discard the recorded future, to simulate a different one.
 class PlayController {
-public:
-    PlayController(std::unique_ptr<PlaySession> session, const SceneDocument& edited);
-    PlaySession& session() { return *session_; }
-    const PlaySession& session() const { return *session_; }
-    SceneDocument& document() { return *doc_; }
-    const SceneDocument& document() const { return *doc_; }
+  public:
+    PlayController(std::unique_ptr<PlaySession> session, const SceneDocument &edited);
+    PlaySession &session() { return *session_; }
+    const PlaySession &session() const { return *session_; }
+    SceneDocument &document() { return *doc_; }
+    const SceneDocument &document() const { return *doc_; }
     bool running() const { return running_; }
     bool behindHead() const { return session_->tick() < session_->headTick(); }
+    void submitInput(const GameInput &);
+    void reloadScript(const PlayScript &);
+    void clearInput() { input_.reset(); }
     void play();
     void pause();
     void toggle() { running_ ? pause() : play(); }
@@ -34,13 +37,15 @@ public:
     uint32_t update(double seconds);
     float speed() const { return speed_; }
     void setSpeed(float s);
-    static constexpr uint32_t maxTicksPerUpdate = 8; // a slow frame slows playback rather than stalling the editor
+    static constexpr uint32_t maxTicksPerUpdate =
+        8; // a slow frame slows playback rather than stalling the editor
 
-private:
+  private:
     std::unique_ptr<PlaySession> session_;
     std::unique_ptr<SceneDocument> doc_; // declared after session_: its view of the world dies first
     bool running_ = false;
     float speed_ = 1;
     double carry_ = 0;
+    InputLatch input_;
 };
-}
+} // namespace lab

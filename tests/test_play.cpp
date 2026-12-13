@@ -30,7 +30,10 @@ bool near(float a, float b, float e = 1e-3f) { return std::fabs(a - b) <= e; }
 // A scripted session: one body moving along x, whose velocity pushes change.
 // It keeps every state, so it is the reference the controller is checked against.
 class ScriptedSession final : public PlaySession {
-    struct State { double x = 0, v = 0; };
+    struct State {
+        double x = 0, v = 0;
+        GameInput input;
+    };
     std::vector<State> states_{State{}};
     std::vector<PlayEvent> events_;
     uint64_t tick_ = 0;
@@ -43,11 +46,13 @@ public:
     double fixedStep() const override { return 1.0 / 60; }
     uint32_t historyTicks() const override { return 36000; }
     uint32_t keyframeInterval() const override { return 30; }
-    void advance() override {
+    GameInput lastInput() const override { return states_[tick_].input; }
+    void advance(const GameInput &input = {}) override {
         if (failAfter == 0) throw std::runtime_error("Injected failure");
         if (failAfter > 0) --failAfter;
         if (tick_ < headTick()) { ++tick_; return; }
         State next = states_.back();
+        next.input = input;
         for (const auto& e : events_) if (e.tick == tick_) next.v += e.impulse[0];
         next.x += next.v;
         states_.push_back(next);
@@ -167,6 +172,52 @@ void controller() {
     script->failAfter = 2;
     rejects([&] { play.update(step * 5); });
     CHECK(!play.running() && script->tick() == at + 3);
+}
+
+void controllerInput() {
+    SceneDocument doc(std::make_unique<FakeWorld>(), "asset", "Input", "/nonexistent/input.scene");
+    auto session = std::make_unique<ScriptedSession>();
+    auto *backend = session.get();
+    PlayController play(std::move(session), doc);
+    const auto w = inputIndex(GameKey::W);
+    const double step = 1.0 / 60;
+    play.play();
+    GameInput in;
+    in.keys[w] = 1;
+    in.keyPressed[w] = 1;
+    in.mouseDx = 3;
+    play.submitInput(in);
+    CHECK(play.update(step * .2) == 0);
+    in = {};
+    in.keyReleased[w] = 1;
+    in.mouseDx = 4;
+    play.submitInput(in);
+    CHECK(play.update(step * .8) == 1);
+    CHECK(backend->lastInput().keyPressed[w] && backend->lastInput().keyReleased[w] &&
+          backend->lastInput().mouseDx == 7);
+    in = {};
+    in.keys[w] = 1;
+    in.keyPressed[w] = 1;
+    in.mouseDx = 9;
+    play.submitInput(in);
+    CHECK(play.update(step * 3) == 3);
+    CHECK(backend->lastInput().keys[w] && !backend->lastInput().keyPressed[w] &&
+          backend->lastInput().mouseDx == 0);
+    play.pause();
+    play.submitInput(in);
+    CHECK(play.update(step) == 0);
+    play.play();
+    CHECK(play.update(step) == 1);
+    CHECK(!backend->lastInput().keys[w] && backend->lastInput().keyReleased[w]);
+    play.seek(2);
+    play.play();
+    play.submitInput(in);
+    CHECK(play.update(step * 4) == 4);
+    CHECK(backend->tick() == 6 && !backend->lastInput().keys[w]);
+    play.seek(2);
+    play.resumeHere();
+    CHECK(play.update(step) == 1);
+    CHECK(backend->lastInput().keyReleased[w]);
 }
 
 void unsupported() {
@@ -373,6 +424,119 @@ void sdk(const std::filesystem::path& zip) {
     auto bad=runtime->play(bytes,broken);auto beforeError=bad->snapshot();rejects([&]{bad->advance();});CHECK(bad->snapshot()==beforeError && bad->tick()==0);
     CHECK(edited->serialize()==bytes);
 
+    // Non-neutral device input drives scripts and physics and survives every replay path.
+    PlayOptions inputOptions;
+    inputOptions.script = PlayScript{
+        "let held = 0; let presses = 0; let releases = 0; let mouse = 0; let analog = 0; let buttons = 0; "
+        "fn main() { while (1) { held = held + key_down(\"W\"); presses = presses + key_pressed(\"W\"); "
+        "releases = releases + key_released(\"W\"); "
+        "mouse = mouse + mouse_dx() + mouse_dy() + mouse_pressed(\"left\"); analog = analog + "
+        "gamepad_axis(\"left_x\") + gamepad_axis(\"right_trigger\"); buttons = buttons + "
+        "gamepad_pressed(\"south\") + gamepad_connected(); "
+        "if (key_pressed(\"space\")) { push(\"" +
+            formatGuid(crate) + "\", 2, 0, 0); } yield; } }",
+        "input", "main"};
+    auto pattern = [](uint64_t t) {
+        GameInput in;
+        in.keys[inputIndex(GameKey::W)] = (t % 70) >= 5 && (t % 70) < 35;
+        in.keys[inputIndex(GameKey::Space)] = (t % 31) == 7;
+        in.mouse[0] = (t % 25) > 10;
+        in.mouseX = float(t % 100);
+        in.mouseY = float(t % 60);
+        in.mouseDx = float(int(t % 7) - 3) * .25f;
+        in.mouseDy = float(t % 3);
+        in.gamepadConnected = (t % 60) >= 10;
+        in.buttons[0] = in.gamepadConnected && (t % 15) < 4;
+        in.axes[0] = float(int(t % 9) - 4) / 4;
+        in.axes[5] = float(t % 11) / 10;
+        return in;
+    };
+    auto global = [](const PlaySession &session, const std::string &name) {
+        for (auto &g : session.scriptGlobals())
+            if (g.name == name)
+                return g.number;
+        return -1.0;
+    };
+    auto globals = [&](const PlaySession &session) {
+        std::vector<double> out;
+        for (auto name : {"held", "presses", "releases", "mouse", "analog", "buttons"})
+            out.push_back(global(session, name));
+        return out;
+    };
+    auto controlled = runtime->play(bytes, inputOptions);
+    auto controlledView = controlled->view();
+    std::vector<std::vector<uint8_t>> inputStates{controlled->snapshot()};
+    std::vector<GameInput> packets{controlled->lastInput()};
+    std::vector<std::vector<double>> expectedGlobals{globals(*controlled)};
+    std::vector<uint64_t> inputHashes{controlled->stateHash()};
+    for (uint64_t t = 0; t < 180; ++t) {
+        auto input = inputTransitions(pattern(t), controlled->lastInput());
+        controlled->advance(input);
+        inputStates.push_back(controlled->snapshot());
+        packets.push_back(input);
+        expectedGlobals.push_back(globals(*controlled));
+        inputHashes.push_back(controlled->stateHash());
+    }
+    CHECK(global(*controlled, "held") > 0 && global(*controlled, "presses") > 0 &&
+          global(*controlled, "releases") > 0 && global(*controlled, "buttons") > 0);
+    for (uint64_t t : {0u, 1u, 29u, 30u, 31u, 77u, 151u, 180u}) {
+        controlled->seek(t);
+        CHECK(controlled->snapshot() == inputStates[t]);
+        CHECK(controlled->lastInput().keys == packets[t].keys &&
+              controlled->lastInput().axes == packets[t].axes &&
+              controlled->lastInput().mouseDx == packets[t].mouseDx);
+    }
+    controlled->seek(0);
+    GameInput hostile;
+    hostile.keys.fill(1);
+    hostile.mouseDx = 900;
+    for (uint64_t t = 1; t <= 180; ++t) {
+        controlled->advance(hostile);
+        CHECK(controlled->snapshot() == inputStates[t]);
+    }
+    controlled->seek(43);
+    controlled->truncate();
+    auto fresh = runtime->play(bytes, inputOptions);
+    for (uint64_t t = 0; t < 43; ++t)
+        fresh->advance(inputTransitions(pattern(t), fresh->lastInput()));
+    for (int i = 0; i < 20; ++i) {
+        controlled->advance(inputTransitions({}, controlled->lastInput()));
+        fresh->advance(inputTransitions({}, fresh->lastInput()));
+        CHECK(global(*controlled, "held") == global(*fresh, "held") &&
+              observe(*controlled, *controlledView) == observe(*fresh, *fresh->view()));
+    }
+    auto beforeInvalid = controlled->snapshot();
+    auto invalid = GameInput{};
+    invalid.axes[0] = std::nanf("");
+    rejects([&] { controlled->advance(invalid); });
+    CHECK(controlled->snapshot() == beforeInvalid);
+    controlled->reloadScript(*inputOptions.script);
+    auto epoch = controlled->tick();
+    CHECK(controlled->firstTick() == epoch);
+    controlled->advance(inputTransitions(pattern(64), controlled->lastInput()));
+    auto epochInput = controlled->snapshot();
+    controlled->advance(inputTransitions(pattern(65), controlled->lastInput()));
+    controlled->seek(epoch + 1);
+    CHECK(controlled->snapshot() == epochInput);
+    controlled->reloadScript({"fn main() { key_down(\"unknown-key\"); }", "invalid-input", "main"});
+    auto unchanged = controlled->snapshot();
+    rejects([&] { controlled->advance(pattern(70)); });
+    CHECK(controlled->snapshot() == unchanged);
+    PlayOptions limited = inputOptions;
+    limited.historyTicks = 100;
+    auto bounded = runtime->play(bytes, limited);
+    for (uint64_t t = 0; t < 180; ++t)
+        bounded->advance(inputTransitions(pattern(t), bounded->lastInput()));
+    auto firstInput = bounded->firstTick();
+    CHECK(firstInput > 0);
+    bounded->seek(firstInput);
+    CHECK(globals(*bounded) == expectedGlobals[firstInput]);
+    for (uint64_t t = firstInput; t <= 180; t += 7) {
+        bounded->seek(t);
+        CHECK(bounded->lastInput().keys == packets[t].keys && bounded->lastInput().axes == packets[t].axes &&
+              globals(*bounded) == expectedGlobals[t] && bounded->stateHash() == inputHashes[t]);
+    }
+
     // The controller over the real engine: the read-only document follows the
     // simulation, and stopping (destroying it) leaves the edited scene as it was.
     {
@@ -410,6 +574,7 @@ int main(int argc, char** argv) {
     try {
         readOnlyDocument();
         controller();
+        controllerInput();
         unsupported();
         if (argc > 1) sdk(argv[1]);
         std::cout << "play tests passed\n";

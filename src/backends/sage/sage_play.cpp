@@ -71,7 +71,6 @@ class Api {
     abi::Result (*scrub)(abi::ReplayLog *, uint64_t) = nullptr;
     uint64_t (*firstTick)(const abi::ReplayLog *) = nullptr;
     uint64_t (*lastTick)(const abi::ReplayLog *) = nullptr;
-    abi::Result (*simSnapshot)(const abi::SimState *, const abi::Allocator *, uint8_t **, size_t *) = nullptr;
     abi::ReplayOps (*simOps)(abi::SimState *) = nullptr;
 
     explicit Api(const Sdk &sdk) : sdk(sdk) {
@@ -114,7 +113,6 @@ class Api {
             load(scrub, "sage_replay_log_scrub");
             load(firstTick, "sage_replay_log_first_tick");
             load(lastTick, "sage_replay_log_last_tick");
-            load(simSnapshot, "sage_sim_snapshot");
             load(simOps, "sage_replay_ops_sim");
         } catch (...) {
             SDL_UnloadObject(handle);
@@ -170,11 +168,52 @@ struct ScriptApi {
 namespace {
 abi::Guid toAbi(Guid g) { return {g.lo, g.hi}; }
 
-// One simulated copy of a scene. SAGE's replay log keeps the inputs and the
-// periodic keyframes; this session wraps the engine's step so recorded pushes
-// are applied at their tick both live and when the log re-simulates. Every
-// input is neutral until the editor forwards game input (a later milestone),
-// which is what lets advance() replay behind the head by stepping directly.
+abi::Input toAbiInput(const GameInput &input) {
+    auto in = canonicalInput(input);
+    abi::Input out;
+    std::memset(&out, 0, sizeof(out));
+    static_assert(inputIndex(GameMouse::Count) == abi::MouseButtonCount);
+    static_assert(inputIndex(GameKey::Count) == abi::KeyCount &&
+                  inputIndex(GameButton::Count) == abi::GamepadButtonCount &&
+                  inputIndex(GameAxis::Count) == abi::GamepadAxisCount);
+    std::copy(in.keys.begin(), in.keys.end(), out.keyDown);
+    std::copy(in.keyPressed.begin(), in.keyPressed.end(), out.keyPressed);
+    std::copy(in.keyReleased.begin(), in.keyReleased.end(), out.keyReleased);
+    std::copy(in.mouse.begin(), in.mouse.end(), out.mouseDown);
+    std::copy(in.mousePressed.begin(), in.mousePressed.end(), out.mousePressed);
+    std::copy(in.mouseReleased.begin(), in.mouseReleased.end(), out.mouseReleased);
+    out.mouseX = in.mouseX;
+    out.mouseY = in.mouseY;
+    out.mouseDx = in.mouseDx;
+    out.mouseDy = in.mouseDy;
+    out.gamepadConnected = in.gamepadConnected;
+    std::copy(in.buttons.begin(), in.buttons.end(), out.gamepadDown);
+    std::copy(in.buttonPressed.begin(), in.buttonPressed.end(), out.gamepadPressed);
+    std::copy(in.buttonReleased.begin(), in.buttonReleased.end(), out.gamepadReleased);
+    std::copy(in.axes.begin(), in.axes.end(), out.gamepadAxes);
+    return out;
+}
+GameInput fromAbiInput(const abi::Input &in) {
+    GameInput out;
+    std::copy(std::begin(in.keyDown), std::end(in.keyDown), out.keys.begin());
+    std::copy(std::begin(in.keyPressed), std::end(in.keyPressed), out.keyPressed.begin());
+    std::copy(std::begin(in.keyReleased), std::end(in.keyReleased), out.keyReleased.begin());
+    std::copy(std::begin(in.mouseDown), std::end(in.mouseDown), out.mouse.begin());
+    std::copy(std::begin(in.mousePressed), std::end(in.mousePressed), out.mousePressed.begin());
+    std::copy(std::begin(in.mouseReleased), std::end(in.mouseReleased), out.mouseReleased.begin());
+    out.mouseX = in.mouseX;
+    out.mouseY = in.mouseY;
+    out.mouseDx = in.mouseDx;
+    out.mouseDy = in.mouseDy;
+    out.gamepadConnected = in.gamepadConnected != 0;
+    std::copy(std::begin(in.gamepadDown), std::end(in.gamepadDown), out.buttons.begin());
+    std::copy(std::begin(in.gamepadPressed), std::end(in.gamepadPressed), out.buttonPressed.begin());
+    std::copy(std::begin(in.gamepadReleased), std::end(in.gamepadReleased), out.buttonReleased.begin());
+    std::copy(std::begin(in.gamepadAxes), std::end(in.gamepadAxes), out.axes.begin());
+    return out;
+}
+// SAGE stores the per-tick input alongside keyframes. Both seek and forward
+// playback behind the head restore/re-simulate that log, never live devices.
 class Session final : public PlaySession {
     std::shared_ptr<Api> api_;
     ViewFactory views_;
@@ -191,13 +230,44 @@ class Session final : public PlaySession {
     std::string scriptNativeError_;
     std::vector<PlayEvent> events_; // sorted by tick
 
-    static abi::Result snapshotThunk(void *user, const abi::Allocator *a, uint8_t **bytes, size_t *size) {
+    // S5's composite snapshot omits current_input. Keep the last applied
+    // packet in this adapter's private keyframe envelope as well as in the log.
+    static abi::Result snapshotThunk(void *user, const abi::Allocator *allocator, uint8_t **bytes,
+                                     size_t *size) {
         auto *s = static_cast<Session *>(user);
-        return s->engineOps_.snapshot(s->engineOps_.user, a, bytes, size);
+        const auto &a = allocator ? *allocator : heap;
+        uint8_t *engine = nullptr;
+        size_t length = 0;
+        auto result = s->engineOps_.snapshot(s->engineOps_.user, &a, &engine, &length);
+        if (result)
+            return result;
+        auto combined = static_cast<uint8_t *>(a.alloc(length + sizeof(abi::Input), a.user));
+        if (!combined) {
+            a.free(engine, a.user);
+            return -3;
+        }
+        std::memcpy(combined, engine, length);
+        std::memcpy(combined + length, &s->sim_.currentInput, sizeof(abi::Input));
+        a.free(engine, a.user);
+        *bytes = combined;
+        *size = length + sizeof(abi::Input);
+        return 0;
     }
     static abi::Result restoreThunk(void *user, const uint8_t *bytes, size_t size) {
         auto *s = static_cast<Session *>(user);
-        return s->engineOps_.restore(s->engineOps_.user, bytes, size);
+        if (size < sizeof(abi::Input))
+            return -1;
+        abi::Input input{};
+        std::memcpy(&input, bytes + size - sizeof(input), sizeof(input));
+        try {
+            input = toAbiInput(fromAbiInput(input));
+        } catch (...) {
+            return -1;
+        }
+        auto result = s->engineOps_.restore(s->engineOps_.user, bytes, size - sizeof(input));
+        if (!result)
+            s->sim_.currentInput = input;
+        return result;
     }
     static abi::Result stepUnchecked(void *user, const abi::Input *input) {
         auto *s = static_cast<Session *>(user);
@@ -229,7 +299,7 @@ class Session final : public PlaySession {
             return stepUnchecked(user, input);
         uint8_t *bytes = nullptr;
         size_t size = 0;
-        auto result = s->engineOps_.snapshot(s->engineOps_.user, &heap, &bytes, &size);
+        auto result = snapshotThunk(user, &heap, &bytes, &size);
         if (result)
             return result;
         try {
@@ -238,7 +308,7 @@ class Session final : public PlaySession {
             result = -3;
         }
         if (result) {
-            auto restored = s->engineOps_.restore(s->engineOps_.user, bytes, size);
+            auto restored = restoreThunk(user, bytes, size);
             if (restored)
                 result = restored;
         }
@@ -326,6 +396,84 @@ class Session final : public PlaySession {
         }
         return value;
     }
+    enum class InputRead {
+        KeyDown,
+        KeyPressed,
+        KeyReleased,
+        MouseDown,
+        MousePressed,
+        MouseReleased,
+        MouseX,
+        MouseY,
+        MouseDx,
+        MouseDy,
+        PadDown,
+        PadPressed,
+        PadReleased,
+        Axis,
+        Connected
+    };
+    template <InputRead read>
+    static script::Value nativeInput(void *, uint32_t argc, const script::Value *args, void *raw) {
+        auto &s = *static_cast<Session *>(raw);
+        script::Value value{};
+        value.type = 1;
+        try {
+            if (!s.scriptTick_)
+                throw std::runtime_error("Input reads are only available inside a running script fiber");
+            auto in = fromAbiInput(s.sim_.currentInput);
+            constexpr bool named = read == InputRead::KeyDown || read == InputRead::KeyPressed ||
+                                   read == InputRead::KeyReleased || read == InputRead::MouseDown ||
+                                   read == InputRead::MousePressed || read == InputRead::MouseReleased ||
+                                   read == InputRead::PadDown || read == InputRead::PadPressed ||
+                                   read == InputRead::PadReleased || read == InputRead::Axis;
+            if constexpr (named) {
+                if (argc != 1 || args[0].type != 2)
+                    throw std::runtime_error("Input control name must be one string");
+                if constexpr (read == InputRead::KeyDown || read == InputRead::KeyPressed ||
+                              read == InputRead::KeyReleased) {
+                    auto key = gameKey(args[0].text);
+                    if (key == GameKey::Unknown)
+                        throw std::runtime_error("Unknown game key");
+                    auto i = inputIndex(key);
+                    value.number = read == InputRead::KeyDown      ? in.keys[i]
+                                   : read == InputRead::KeyPressed ? in.keyPressed[i]
+                                                                   : in.keyReleased[i];
+                } else if constexpr (read == InputRead::MouseDown || read == InputRead::MousePressed ||
+                                     read == InputRead::MouseReleased) {
+                    auto i = gameMouse(args[0].text);
+                    if (i < 0)
+                        throw std::runtime_error("Unknown mouse button");
+                    value.number = read == InputRead::MouseDown      ? in.mouse[i]
+                                   : read == InputRead::MousePressed ? in.mousePressed[i]
+                                                                     : in.mouseReleased[i];
+                } else if constexpr (read == InputRead::Axis) {
+                    auto i = gameAxis(args[0].text);
+                    if (i < 0)
+                        throw std::runtime_error("Unknown gamepad axis");
+                    value.number = in.axes[i];
+                } else {
+                    auto i = gameButton(args[0].text);
+                    if (i < 0)
+                        throw std::runtime_error("Unknown gamepad button");
+                    value.number = read == InputRead::PadDown      ? in.buttons[i]
+                                   : read == InputRead::PadPressed ? in.buttonPressed[i]
+                                                                   : in.buttonReleased[i];
+                }
+            } else {
+                if (argc != 0)
+                    throw std::runtime_error("This input read takes no arguments");
+                value.number = read == InputRead::MouseX    ? in.mouseX
+                               : read == InputRead::MouseY  ? in.mouseY
+                               : read == InputRead::MouseDx ? in.mouseDx
+                               : read == InputRead::MouseDy ? in.mouseDy
+                                                            : in.gamepadConnected;
+            }
+        } catch (const std::exception &e) {
+            s.scriptNativeError_ = e.what();
+        }
+        return value;
+    }
     void *compileScript(const PlayScript &source, bool preserve) {
         if (source.source.size() > 1024 * 1024 || source.source.find('\0') != std::string::npos)
             throw std::runtime_error("Script source must be text up to 1 MiB");
@@ -338,6 +486,34 @@ class Session final : public PlaySession {
         try {
             ok(scriptApi_->native(vm, "tick", nativeTick, this), "Register tick");
             ok(scriptApi_->native(vm, "push", nativePush, this), "Register push");
+            ok(scriptApi_->native(vm, "key_down", nativeInput<InputRead::KeyDown>, this),
+               "Register key_down");
+            ok(scriptApi_->native(vm, "key_pressed", nativeInput<InputRead::KeyPressed>, this),
+               "Register key_pressed");
+            ok(scriptApi_->native(vm, "key_released", nativeInput<InputRead::KeyReleased>, this),
+               "Register key_released");
+            ok(scriptApi_->native(vm, "mouse_down", nativeInput<InputRead::MouseDown>, this),
+               "Register mouse_down");
+            ok(scriptApi_->native(vm, "mouse_pressed", nativeInput<InputRead::MousePressed>, this),
+               "Register mouse_pressed");
+            ok(scriptApi_->native(vm, "mouse_released", nativeInput<InputRead::MouseReleased>, this),
+               "Register mouse_released");
+            ok(scriptApi_->native(vm, "mouse_x", nativeInput<InputRead::MouseX>, this), "Register mouse_x");
+            ok(scriptApi_->native(vm, "mouse_y", nativeInput<InputRead::MouseY>, this), "Register mouse_y");
+            ok(scriptApi_->native(vm, "mouse_dx", nativeInput<InputRead::MouseDx>, this),
+               "Register mouse_dx");
+            ok(scriptApi_->native(vm, "mouse_dy", nativeInput<InputRead::MouseDy>, this),
+               "Register mouse_dy");
+            ok(scriptApi_->native(vm, "gamepad_down", nativeInput<InputRead::PadDown>, this),
+               "Register gamepad_down");
+            ok(scriptApi_->native(vm, "gamepad_pressed", nativeInput<InputRead::PadPressed>, this),
+               "Register gamepad_pressed");
+            ok(scriptApi_->native(vm, "gamepad_released", nativeInput<InputRead::PadReleased>, this),
+               "Register gamepad_released");
+            ok(scriptApi_->native(vm, "gamepad_axis", nativeInput<InputRead::Axis>, this),
+               "Register gamepad_axis");
+            ok(scriptApi_->native(vm, "gamepad_connected", nativeInput<InputRead::Connected>, this),
+               "Register gamepad_connected");
             scriptNativeError_.clear();
             if (scriptApi_->load(vm, source.module.c_str(), source.source.c_str()) != 0 ||
                 *scriptApi_->error(vm) || !scriptNativeError_.empty())
@@ -399,7 +575,7 @@ class Session final : public PlaySession {
             // Keep the history's keyframes inside the memory budget.
             uint8_t *bytes = nullptr;
             size_t size = 0;
-            ok(api_->simSnapshot(&sim_, &heap, &bytes, &size), "Snapshot the simulation");
+            ok(snapshotThunk(this, &heap, &bytes, &size), "Snapshot the simulation");
             std::free(bytes);
             const uint64_t keyframes =
                 std::max<uint64_t>(2, options.keyframeBudget / std::max<size_t>(size, 1));
@@ -434,14 +610,14 @@ class Session final : public PlaySession {
     double fixedStep() const override { return step_; }
     uint32_t historyTicks() const override { return history_; }
     uint32_t keyframeInterval() const override { return interval_; }
-    void advance() override {
+    GameInput lastInput() const override { return fromAbiInput(sim_.currentInput); }
+    void advance(const GameInput &input = {}) override {
         if (tick_ < head_) {
-            // Replay: the recorded input is neutral and recorded pushes reapply in the thunk.
-            ok(stepThunk(this, &neutral_), "Replay tick");
-            ++tick_;
+            seek(tick_ + 1);
         } else {
-            ok(api_->record(log_, tick_ - epochStart_, &neutral_), "Record tick");
-            ok(stepThunk(this, &neutral_), "Simulate tick");
+            auto recorded = toAbiInput(input);
+            ok(api_->record(log_, tick_ - epochStart_, &recorded), "Record tick");
+            ok(stepThunk(this, &recorded), "Simulate tick");
             head_ = ++tick_;
             ok(api_->record(log_, head_ - epochStart_, &neutral_), "Record tick");
             const uint64_t first = firstTick();
@@ -501,7 +677,7 @@ class Session final : public PlaySession {
     std::vector<uint8_t> snapshot() const override {
         uint8_t *bytes = nullptr;
         size_t size = 0;
-        ok(api_->simSnapshot(&sim_, &heap, &bytes, &size), "Snapshot the simulation");
+        ok(snapshotThunk(const_cast<Session *>(this), &heap, &bytes, &size), "Snapshot the simulation");
         std::unique_ptr<void, decltype(&std::free)> owner(bytes, &std::free);
         return {bytes, bytes + size};
     }
