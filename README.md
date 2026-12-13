@@ -29,11 +29,11 @@ builds and exports across desktop and custom target platforms.
 > whose undo returns byte-identical saves), and inspector panels generated from
 > SAGE's schema reflection for project schema files and scene components, and
 > play-in-editor over SAGE's deterministic replay (pause, single-step, scrub to
-> any recorded tick, resume from a chosen tick). Script and material hot-reload
-> (the rest of E4) wait on an engine-rendered viewport and script assets.
+> any recorded tick, resume from a chosen tick), startup scripts with safe live
+> reload, and material reloads in a depth-tested SAGE Vulkan scene preview.
 > Published-SDK CI is wired through a
 > URL + SHA-256 workflow dispatch; a hosted run still needs a published pack.
-> See [E0](docs/E0.md), [E1](docs/E1.md), [E2](docs/E2.md), [E3](docs/E3.md), [E4](docs/E4.md),
+> See [E0](docs/E0.md), [E1](docs/E1.md), [E2](docs/E2.md), [E3](docs/E3.md), [E4](docs/E4.md), [E4b](docs/E4B.md),
 > [editor direction](docs/EDITOR_DIRECTION.md), and [SEED.md](SEED.md).
 
 The authoring direction combines Flax-inspired game-making workflows with
@@ -149,7 +149,7 @@ git submodule update --init --recursive
 ### Configure (Standalone — Zero Embedded Engine)
 
 ```sh
-brew install cmake ninja libarchive openssl json-c vulkan-headers vulkan-loader molten-vk
+brew install cmake ninja libarchive openssl json-c vulkan-headers vulkan-loader molten-vk shaderc
 cmake -S . -B build -G Ninja \
   -DCMAKE_PREFIX_PATH="$(brew --prefix libarchive);$(brew --prefix openssl);$(brew --prefix json-c)"
 cmake --build build --parallel
@@ -197,6 +197,16 @@ discard the recorded future and simulate a new one from that tick. Pushes are
 recorded too, so rewinding replays them exactly (`--play <ticks>`, `--push`
 and `--seek` script this on launch) — see [E4 notes](docs/E4.md).
 
+Import `.sage` or `.sagescript` files and choose a startup script in the Scene
+panel. The current SDK runs SAGE's own `let` / `fn` language, not Lua; its entry
+is `main()`. **Live reload** watches saved source changes, keeps compatible
+globals, and starts a new replay epoch when code changes. Select a material in
+the same panel to shade the scene's collider geometry; changes rebuild through
+the pinned SDK and preserve named material handles. **PBR preview** uses the
+shared SAGE Vulkan device with original editor shaders (built with `glslc`,
+from `shaderc`). The SDK-free view uses explicitly labeled Ink proxies.
+See [E4b](docs/E4B.md) for examples and verification.
+
 For a runtime check against an external packaged artifact:
 
 ```sh
@@ -214,6 +224,7 @@ Useful CMake options:
 | --- | --- | --- |
 | `SAGELAB_USE_SYSTEM_SDL3` | `OFF` | Use a preinstalled system SDL3 (`find_package(SDL3)`) instead of building `third_party/SDL` |
 | `SAGELAB_ENABLE_VULKAN` | `ON` | Include Dear ImGui's Vulkan backend (`imgui_impl_vulkan`) when Vulkan headers are found |
+| `SAGELAB_TEST_EDITOR_GUI` | `OFF` | Enable the optional shipping-editor live-reload test (needs a desktop renderer and a packaged SDK) |
 | `SAGELAB_BUILD_TESTS` | `ON` | Enable importer/toolchain regression tests (Python 3 required) |
 | `SAGELAB_TEST_SAGE_SDK_ZIP` | `""` | Optional path to a packaged `sage-sdk-*.zip` used **only** by runtime ingestion integration tests (never linked into `sage-lab`) |
 
@@ -225,7 +236,7 @@ Detailed exit criteria live in [SEED.md](SEED.md) (§8):
 - **E1 — Implemented and locally validated:** `.sagelab` manifest (pinning engine SDK & toolchain IDs), asset database with source thumbnails, incremental asset rebuilds via dynamic `libsage_pack_shared`, import flow.
 - **E2 — Implemented and locally validated:** SAGEBIN1 scenes through the S3 entity ABI, stable GUID selection, outliner with reparenting, translate/rotate/scale gizmos, grid/snap, and a command journal (move, reparent, create, delete, property edit) whose undo and redo restore byte-identical scenes.
 - **E3 — Implemented and locally validated:** Inspector panels generated from S4 schema metadata (types, ranges, units, enums, flags, tooltips, categories, display hints) with engine-side validation, for project schema INIs (saved by rewriting only changed values, then recompiled to verify) and scene components (undo to byte-identical scenes).
-- **E4 — Play-in-editor & deterministic timeline (play and timeline implemented; hot-reload pending):** In-process play/pause/stop over S5 replay, live read-only inspection, recorded pushes, scrubbing to any recorded tick and resuming from a chosen one. Script and material hot-reload wait on an engine-rendered scene viewport and script assets.
+- **E4 — Play, timeline and live reload implemented; authoring limits documented:** In-process play/pause/stop, live inspection, recorded pushes, rewind/resume, SAGE script assets and global-preserving reload epochs, and ID-preserving material reload in a shared-device Vulkan preview. See [E4b](docs/E4B.md) for the shader/material subset, primitive geometry, and remaining game-input and asset-rendering work.
 - **E5 — Asset & material editors:** Material, texture, audio bank, schema, and volume authoring views.
 - **E6 — Export pipeline & console plugin registry:** Standalone game packaging using configured host/cross-toolchains (e.g., NIMBUS/KUMO), external console plugin dispatch, license manifest gate.
 

@@ -55,3 +55,17 @@ if(SAGELAB_TEST_SAGE_SDK_ZIP)
     add_test(NAME play_sdk_replay COMMAND sagelab_play_test "${SAGELAB_TEST_SAGE_SDK_ZIP}")
     set_tests_properties(play_sdk_replay PROPERTIES TIMEOUT 120)
 endif()
+
+if(SAGELAB_TEST_SAGE_SDK_ZIP)
+    add_executable(sagelab_live_test test_live.cpp)
+    target_link_libraries(sagelab_live_test PRIVATE sagelab_sage_backend)
+    add_test(NAME live_sdk_render_reload COMMAND sagelab_live_test "${SAGELAB_TEST_SAGE_SDK_ZIP}")
+    set_tests_properties(live_sdk_render_reload PROPERTIES TIMEOUT 120)
+endif()
+
+if(SAGELAB_TEST_EDITOR_GUI AND SAGELAB_TEST_SAGE_SDK_ZIP)
+    add_test(NAME editor_live_reload COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_editor_live.py" "$<TARGET_FILE:sage-lab>"
+        "$<TARGET_FILE:sagelab_live_test>" "${SAGELAB_TEST_SAGE_SDK_ZIP}")
+    set_tests_properties(editor_live_reload PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+endif()

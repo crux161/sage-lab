@@ -25,6 +25,7 @@ std::string kind(const fs::path& path) {
     if(ext==".png" || ext==".jpg" || ext==".jpeg" || ext==".tga" || ext==".hdr")return "texture";
     if(ext==".ini")return path.stem().extension()==".mat" ? "material" : "schema";
     if(ext==".scene")return "scene";
+    if(ext==".sage" || ext==".sagescript")return "script";
     return "blob";
 }
 }
@@ -40,6 +41,7 @@ Project Project::create(const fs::path& path,const std::string& title,const std:
 void Project::save() const {
     Json j=Json::object(); j.set("schema_version",Json::number(1)); j.set("name",Json::text(name));
     j.set("sdk_id",Json::text(sdkId)); j.set("toolchain_id",Json::text(toolchainId));
+    if(!startupScript.empty())j.set("startup_script",Json::text(startupScript));
     Json list=Json::array();
     for(auto& a:assets) {
         Json v=Json::object(); v.set("id",Json::text(a.id)); v.set("name",Json::text(a.name));
@@ -57,19 +59,21 @@ Project Project::open(const fs::path& path) {
     auto j=Json::parse(readText(p.manifest)); require(j.at("schema_version").integer()==1,"Unsupported project version");
     p.name=j.at("name").string(); p.sdkId=j.at("sdk_id").string(); p.toolchainId=j.at("toolchain_id").string();
     require(!p.name.empty() && p.name.size()<=128 && !p.sdkId.empty(),"Invalid project identity");
+    if(j.has("startup_script"))p.startupScript=j.at("startup_script").string();
     std::set<std::string> ids,paths;
     for(auto v:j.at("assets").elements()) {
         require(p.assets.size()<10000,"Project asset limit exceeded");
         ProjectAsset a{v.at("id").string(),v.at("name").string(),v.at("kind").string(),v.at("source").string(),v.at("virtual_path").string(),{}};
         require(a.id.size()==32 && a.id.find_first_not_of("0123456789abcdef")==std::string::npos,"Invalid asset identity");
         require(ids.insert(a.id).second,"Duplicate asset identity");
-        require(a.kind=="mesh" || a.kind=="texture" || a.kind=="material" || a.kind=="schema" || a.kind=="scene" || a.kind=="blob","Unsupported importer kind");
+        require(a.kind=="mesh" || a.kind=="texture" || a.kind=="material" || a.kind=="schema" || a.kind=="scene" || a.kind=="script" || a.kind=="blob","Unsupported importer kind");
         (void)checked(p.root(),a.source,false); (void)relativePath(a.virtualPath);
         std::string folded=a.virtualPath; for(auto& c:folded)c=char(std::tolower((unsigned char)c));
         require(paths.insert(folded).second,"Duplicate asset virtual path");
         for(auto d:v.at("dependencies").elements()) { require(a.dependencies.size()<4096,"Too many source dependencies"); auto t=d.string(); (void)checked(p.root(),t,false); a.dependencies.push_back(t); }
         p.assets.push_back(std::move(a));
     }
+    if(!p.startupScript.empty()) require(std::any_of(p.assets.begin(),p.assets.end(),[&](const auto& a){return a.id==p.startupScript && a.kind=="script";}),"Startup script is not a project script asset");
     return p;
 }
 fs::path Project::sourcePath(const ProjectAsset& a) const { return checked(root(),a.source,true); }
@@ -143,7 +147,8 @@ void Project::validateSources() const {
     }
 }
 void Project::removeAsset(const std::string& id) {
+    auto previousScript=startupScript; if(startupScript==id)startupScript.clear();
     auto before=assets; assets.erase(std::remove_if(assets.begin(),assets.end(),[&](const auto& a){return a.id==id;}),assets.end());
-    try { save(); } catch(...) { assets=std::move(before); throw; }
+    try { save(); } catch(...) { assets=std::move(before); startupScript=previousScript; throw; }
 }
 }

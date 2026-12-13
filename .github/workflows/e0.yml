@@ -24,7 +24,7 @@ jobs:
         with:
           submodules: recursive
       - name: Install editor dependencies
-        run: brew install cmake ninja libarchive openssl json-c vulkan-headers vulkan-loader molten-vk
+        run: brew install cmake ninja libarchive openssl json-c vulkan-headers vulkan-loader molten-vk shaderc
       - name: Download pinned published SDK
         if: github.event_name == 'workflow_dispatch'
         env:

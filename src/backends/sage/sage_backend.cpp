@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "sage_backend.hpp"
+#include "gpu_scene.hpp"
 #include "abi_v1.hpp"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -27,6 +28,10 @@ public:
 };
 class SageBackend final : public EngineBackend {
     Library engine_, pack_;
+    Sdk sdk_;
+    std::unique_ptr<GpuScene> scene_;
+    std::string sceneError_="No authoring device";
+    std::array<bool,2> shaded_{};
     Device* gpu_ = nullptr;
     Handle uiPass_ = 0, viewPass_ = 0;
     struct View { Handle texture = 0; unsigned width = 0, height = 0; };
@@ -51,7 +56,7 @@ class SageBackend final : public EngineBackend {
     Result (*textureInterop_)(const Device*, Handle, VkTexture*);
     Result (*read_)(Device*, Handle, uint8_t*, int32_t);
 public:
-    explicit SageBackend(const Sdk& sdk) : engine_(sdk.engineLibrary), pack_(sdk.packLibrary) {
+    explicit SageBackend(const Sdk& sdk) : engine_(sdk.engineLibrary), pack_(sdk.packLibrary), sdk_(sdk) {
         auto abi = engine_.symbol<uint32_t (*)()>("sage_sdk_abi_version");
         auto version = engine_.symbol<const char* (*)()>("sage_version_string");
         auto target = engine_.symbol<const char* (*)()>("sage_target_triple_string");
@@ -77,6 +82,7 @@ public:
     ~SageBackend() override {
         if (!gpu_) return;
         idle_(gpu_);
+        scene_.reset();
         for (auto& view : views_) if (view.texture) textureDestroy_(gpu_, view.texture);
         if (uiPass_) passDestroy_(gpu_, uiPass_);
         if (viewPass_) passDestroy_(gpu_, viewPass_);
@@ -108,6 +114,7 @@ public:
         }
         gpu_ = create_(&config);
         if (!gpu_) throw std::runtime_error("SAGE could not create a Vulkan authoring device");
+        try{scene_=loadSageGpuScene(sdk_,gpu_);sceneError_.clear();}catch(const std::exception& e){sceneError_=e.what();}
         RenderPassDesc desc{}; desc.colorCount = 1;
         desc.colors[0] = {1, 1, 0, 0, 0}; // RGBA8, clear, store, offscreen
         ok(passCreate_(gpu_, &desc, &viewPass_), "Create viewport render pass");
@@ -118,6 +125,11 @@ public:
             ok(passCreate_(gpu_, &desc, &uiPass_), "Create editor render pass");
         }
     }
+    std::string sceneSupport() const override {return sceneError_;}
+    ViewportImage renderScene(unsigned index,unsigned width,unsigned height,const SceneWorld& world,const RenderCamera& camera,const SceneMaterial& material) override {
+        if(!scene_)throw std::runtime_error(sceneError_);
+        auto result=scene_->draw(index,width,height,world,camera,material);shaded_.at(index)=true;return result;
+    }
     void waitIdle() override { if (gpu_) ok(idle_(gpu_), "Wait for GPU"); }
     void resize(int width, int height) override {
         if (width == width_ && height == height_) return;
@@ -125,6 +137,7 @@ public:
     }
     void beginFrame() override { ok(frameBegin_(gpu_), "Begin frame"); }
     ViewportImage clearViewport(unsigned index, unsigned width, unsigned height, const std::array<float, 4>& color) override {
+        shaded_.at(index)=false;
         auto& view = views_.at(index);
         width = std::clamp(width, 1u, 4096u); height = std::clamp(height, 1u, 4096u);
         if (width != view.width || height != view.height) {
@@ -157,6 +170,7 @@ public:
     void endUi() override { ok(passEnd_(gpu_), "End UI pass"); }
     void endFrame() override { ok(frameEnd_(gpu_), "Submit frame"); }
     std::vector<uint8_t> readViewport(unsigned index) override {
+        if(shaded_.at(index))return scene_->read(index);
         const auto& view = views_.at(index); waitIdle();
         std::vector<uint8_t> pixels(size_t(view.width) * view.height * 4);
         ok(read_(gpu_, view.texture, pixels.data(), int32_t(view.width * 4)), "Read viewport pixels"); return pixels;

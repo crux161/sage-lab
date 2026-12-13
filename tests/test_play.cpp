@@ -344,6 +344,35 @@ void sdk(const std::filesystem::path& zip) {
     noKeyframes.keyframeInterval = 0;
     rejects([&] { runtime->play(bytes, noKeyframes); });
 
+    // Script VM snapshots participate in replay; code changes start a safe epoch.
+    PlayOptions scripted;
+    scripted.script=PlayScript{"let count = 0; fn main() { while (1) { count = count + 1; yield; } }", "game", "main"};
+    auto script=runtime->play(bytes,scripted);
+    CHECK(script->hasScript() && script->scriptGeneration()==1);
+    auto count=[&]{for(auto& g:script->scriptGlobals())if(g.name=="count")return g.number;return -1.0;};
+    for(int i=0;i<17;++i)script->advance();
+    CHECK(count()==17);auto at17=script->snapshot();
+    script->seek(7);CHECK(count()==7);script->seek(17);CHECK(script->snapshot()==at17);
+    auto firstBefore=script->firstTick();
+    rejects([&]{script->reloadScript({"fn main( {", "game", "main"});});
+    CHECK(script->snapshot()==at17 && script->firstTick()==firstBefore && script->scriptGeneration()==1);
+    rejects([&]{script->reloadScript({"let count = 999; fn missing() {}", "game", "main"});});
+    CHECK(script->snapshot()==at17);
+    script->seek(11);
+    script->reloadScript({"let count = 900; let introduced = 42; fn main() { while (1) { count = count + 2; yield; } }", "game", "main"});
+    CHECK(count()==11 && script->firstTick()==11 && script->headTick()==11 && script->scriptGeneration()==2);
+    rejects([&]{script->seek(10);});
+    script->advance();CHECK(count()==13);auto at12=script->snapshot();
+    script->advance();script->seek(12);CHECK(script->snapshot()==at12 && count()==13);
+    script->seek(11);script->truncate();script->advance();CHECK(script->snapshot()==at12);
+    PlayOptions pushed;pushed.script=PlayScript{"fn main() { push(\""+formatGuid(crate)+"\", 6, 0, 0); yield; }","game","main"};
+    auto native=runtime->play(bytes,pushed);native->advance();CHECK(native->motion(crate)->linear[0]>2.9f);
+    auto nativeState=native->snapshot();
+    rejects([&]{native->reloadScript({"let broken = push(\""+formatGuid(crate)+"\", 99, 0, 0); fn main() {}","game","main"});});CHECK(native->snapshot()==nativeState);
+    PlayOptions broken;broken.script=PlayScript{"let value = 0; fn main() { value = 9; push(\"bad-guid\", 1, 0, 0); }","game","main"};
+    auto bad=runtime->play(bytes,broken);auto beforeError=bad->snapshot();rejects([&]{bad->advance();});CHECK(bad->snapshot()==beforeError && bad->tick()==0);
+    CHECK(edited->serialize()==bytes);
+
     // The controller over the real engine: the read-only document follows the
     // simulation, and stopping (destroying it) leaves the edited scene as it was.
     {

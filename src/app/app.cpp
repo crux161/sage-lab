@@ -1,27 +1,29 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "app.hpp"
-#include "project/project.hpp"
-#include "build/build.hpp"
 #include "asset_browser/thumbnail.hpp"
-#include <functional>
-#include <map>
-#include <optional>
 #include "backends/sage/sage_backend.hpp"
 #include "backends/sage/sage_scene.hpp"
 #include "backends/sage/sage_schema.hpp"
+#include "build/build.hpp"
 #include "engine/play.hpp"
+#include "backends/sage/sage_render.hpp"
+#include "imgui.h"
+#include "imgui_impl_sdl3.h"
+#include "imgui_impl_sdlrenderer3.h"
+#include "imgui_internal.h"
+#include "project/live_sources.hpp"
 #include "project/play_controller.hpp"
+#include "project/project.hpp"
 #include "project/scene_document.hpp"
 #include "project/schema_document.hpp"
+#include "ui/nodo.hpp"
+#include "ui/phosphor.hpp"
 #include "viewport/play_bar.hpp"
 #include "viewport/scene_panels.hpp"
 #include "viewport/scene_view.hpp"
-#include "ui/nodo.hpp"
-#include "ui/phosphor.hpp"
-#include "imgui.h"
-#include "imgui_internal.h"
-#include "imgui_impl_sdl3.h"
-#include "imgui_impl_sdlrenderer3.h"
+#include <functional>
+#include <map>
+#include <optional>
 #ifdef SAGELAB_IMGUI_HAS_VULKAN
 #include "imgui_impl_vulkan.h"
 #include <SDL3/SDL_vulkan.h>
@@ -161,6 +163,19 @@ class Editor {
         VkImageView view = VK_NULL_HANDLE;
 #endif
     };
+    Thumb sceneImage_;
+    std::vector<Thumb> retiredThumbs_;
+    std::unique_ptr<SceneRenderer> sceneRenderer_;
+    std::string sceneRenderError_, previewMaterial_, liveScriptId_;
+    LiveSources liveSources_;
+    struct LiveScan { LiveSources sources; std::vector<LiveChange> changes; uint64_t generation; };
+    std::future<LiveScan> liveScanTask_;
+    uint64_t liveProjectGeneration_ = 0;
+    bool autoReload_ = true, materialBuildQueued_ = false, shaded_ = true;
+    uint64_t lastRenderRevision_ = 0, lastMaterialRevision_ = 0;
+    const SceneDocument *lastRenderedDoc_ = nullptr;
+    std::array<float, 9> lastRenderCamera_{};
+    std::chrono::steady_clock::time_point lastLiveScan_{};
     struct DecodedThumb { std::string id; Thumbnail pixels; fs::file_time_type mtime; uintmax_t size; };
     std::map<std::string, Thumb> thumbs_;
     std::future<std::vector<DecodedThumb>> thumbTask_;
@@ -219,7 +234,10 @@ class Editor {
     }
     void closeWindow() {
         if (backend_) backend_->waitIdle();
-        for (auto& entry : thumbs_) destroyThumbGpu(entry.second);
+        destroyThumbGpu(sceneImage_);
+        for (auto &entry : thumbs_)
+            retireThumbGpu(entry.second);
+        collectRetiredThumbs();
 #ifdef SAGELAB_IMGUI_HAS_VULKAN
         if (thumbPool_ && backend_ && thumbVkReady_) {
             thumbVk_.DestroyCommandPool(reinterpret_cast<VkDevice>(backend_->nativeDevice().device), thumbPool_, nullptr);
@@ -282,8 +300,15 @@ class Editor {
     void openProject(const fs::path& path) {
         auto p = Project::open(path);
         closeScene(); sceneRuntime_.reset(); closeSchemas();
-        for (auto& entry : thumbs_) destroyThumbGpu(entry.second);
+        for (auto &entry : thumbs_)
+            retireThumbGpu(entry.second);
         thumbs_.clear();
+        sceneRenderer_.reset();
+        sceneRenderError_.clear();
+        previewMaterial_.clear();
+        liveSources_.reset();++liveProjectGeneration_;
+        materialBuildQueued_ = false;
+        lastRenderedDoc_ = nullptr;
         project_ = std::move(p); selectedAsset_.clear(); lastBuild_.reset(); buildLog_.clear();
         registry_.select("project", project_->manifest.string());
         focusAssets_ = true;
@@ -312,8 +337,13 @@ class Editor {
     }
     void closeProject() {
         closeScene(); sceneRuntime_.reset(); closeSchemas();
-        for (auto& entry : thumbs_) destroyThumbGpu(entry.second);
+        for (auto &entry : thumbs_)
+            retireThumbGpu(entry.second);
         thumbs_.clear();
+        sceneRenderer_.reset();
+        sceneRenderError_.clear();
+        liveSources_.reset();++liveProjectGeneration_;
+        materialBuildQueued_ = false;
         project_.reset(); selectedAsset_.clear(); lastBuild_.reset(); buildLog_.clear();
         registry_.select("project", "");
     }
@@ -351,6 +381,8 @@ class Editor {
     void closeScene() {
         if (!scene_) return;
         stopPlay();
+        sceneImage_.pixels = {};
+        lastRenderedDoc_ = nullptr;
         sceneView_.cancel(scene_.get());
         scene_.reset(); sceneView_.reset(); scenePanels_.reset();
         inspectEntity_ = false;
@@ -378,7 +410,19 @@ class Editor {
         if (!scene_ || play_ || sceneView_.dragging() || ImGui::IsAnyItemActive()) return;
         try {
             // Play loads the scene as it stands, saved or not; the edit journal is not involved.
-            play_ = std::make_unique<PlayController>(scenes().play(scene_->world().serialize(), PlayOptions{}), *scene_);
+            PlayOptions options;
+            liveScriptId_ = project_ ? project_->startupScript : "";
+            if (!liveScriptId_.empty()) {
+                const auto *asset = findAsset(liveScriptId_);
+                if (!asset || asset->kind != "script")
+                    throw std::runtime_error("Startup script is missing");
+                auto path = project_->sourcePath(*asset);
+                if (fs::file_size(path) > 1024 * 1024)
+                    throw std::runtime_error("Startup script exceeds 1 MiB");
+                options.script = PlayScript{readText(path), asset->name, "main"};
+            }
+            play_ = std::make_unique<PlayController>(scenes().play(scene_->world().serialize(), options),
+                                                     *scene_);
             scenePanels_.reset();
             play_->play();
             char rate[32];
@@ -392,6 +436,7 @@ class Editor {
         const auto tick = play_->session().tick();
         sceneView_.reset(); scenePanels_.reset();
         play_.reset();
+        liveScriptId_.clear();
         if (scene_) scene_->select(selected);
         status_ = "Stopped at tick " + std::to_string(tick) + " · the scene is exactly as you left it";
     }
@@ -629,6 +674,31 @@ class Editor {
         if (r.remove) deleteSelection();
         if (r.frame) sceneView_.frameSelection(*shownScene());
     }
+    void retireThumbGpu(Thumb &t) {
+        Thumb retired;
+        retired.texture = t.texture;
+        retired.sdl = t.sdl;
+        t.texture = {};
+        t.sdl = nullptr;
+#ifdef SAGELAB_IMGUI_HAS_VULKAN
+        retired.image = t.image;
+        retired.memory = t.memory;
+        retired.view = t.view;
+        t.image = VK_NULL_HANDLE;
+        t.memory = VK_NULL_HANDLE;
+        t.view = VK_NULL_HANDLE;
+#endif
+        retiredThumbs_.push_back(std::move(retired));
+    }
+    void collectRetiredThumbs() {
+        if (retiredThumbs_.empty())
+            return;
+        if (backend_)
+            backend_->waitIdle();
+        for (auto &t : retiredThumbs_)
+            destroyThumbGpu(t);
+        retiredThumbs_.clear();
+    }
     void destroyThumbGpu(Thumb& t) {
         if (t.sdl) { SDL_DestroyTexture(t.sdl); t.sdl = nullptr; }
 #ifdef SAGELAB_IMGUI_HAS_VULKAN
@@ -684,14 +754,20 @@ class Editor {
                 bool known = false;
                 for (const auto& a : project_->assets) if (a.id == it->first) { known = true; break; }
                 if (known) ++it;
-                else { destroyThumbGpu(it->second); it = thumbs_.erase(it); }
+                else {
+                    retireThumbGpu(it->second);
+                    it = thumbs_.erase(it);
+                }
             }
             requestThumbs();
         }
     }
     void uploadThumbs() {
-        for (auto& entry : thumbs_) {
-            auto& t = entry.second;
+        std::vector<Thumb *> pending{&sceneImage_};
+        for (auto &entry : thumbs_)
+            pending.push_back(&entry.second);
+        for (auto *image : pending) {
+            auto &t = *image;
             if (t.pixels.rgba.empty() || t.texture) continue;
             if (renderer_) {
                 t.sdl = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, t.pixels.width, t.pixels.height);
@@ -725,7 +801,8 @@ class Editor {
                 if ((bits & (1u << i)) && (props.memoryTypes[i].propertyFlags & flags) == flags) return i;
             return UINT32_MAX;
         };
-        VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        VkImageCreateInfo imageInfo{};
+        imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         imageInfo.imageType = VK_IMAGE_TYPE_2D;
         imageInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
         imageInfo.extent = {w, h, 1};
@@ -739,14 +816,16 @@ class Editor {
         thumbVk_.GetImageMemoryRequirements(device, t.image, &req);
         uint32_t index = memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         if (index == UINT32_MAX) index = memoryType(req.memoryTypeBits, 0);
-        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        VkMemoryAllocateInfo alloc{};
+        alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         alloc.allocationSize = req.size; alloc.memoryTypeIndex = index;
         if (index == UINT32_MAX || thumbVk_.AllocateMemory(device, &alloc, nullptr, &t.memory) != VK_SUCCESS) { fail(); return; }
         thumbVk_.BindImageMemory(device, t.image, t.memory, 0);
 
         VkBuffer staging = VK_NULL_HANDLE;
         VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
-        VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        VkBufferCreateInfo bufferInfo{};
+        bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bufferInfo.size = bytes; bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
         if (thumbVk_.CreateBuffer(device, &bufferInfo, nullptr, &staging) != VK_SUCCESS) { fail(); return; }
         VkMemoryRequirements bufferReq;
@@ -763,7 +842,8 @@ class Editor {
         thumbVk_.UnmapMemory(device, stagingMemory);
 
         if (!thumbPool_) {
-            VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+            VkCommandPoolCreateInfo poolInfo{};
+            poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
             poolInfo.queueFamilyIndex = nd.queueFamily;
             if (thumbVk_.CreateCommandPool(device, &poolInfo, nullptr, &thumbPool_) != VK_SUCCESS) {
                 thumbPool_ = VK_NULL_HANDLE;
@@ -772,19 +852,27 @@ class Editor {
             }
         }
         VkCommandBuffer cmd;
-        VkCommandBufferAllocateInfo cmdAlloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        VkCommandBufferAllocateInfo cmdAlloc{};
+        cmdAlloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         cmdAlloc.commandPool = thumbPool_; cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cmdAlloc.commandBufferCount = 1;
         thumbVk_.AllocateCommandBuffers(device, &cmdAlloc, &cmd);
-        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        VkCommandBufferBeginInfo begin{};
+        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         thumbVk_.BeginCommandBuffer(cmd, &begin);
-        auto barrier = [&](VkImageLayout from, VkImageLayout to, VkAccessFlags srcAccess, VkAccessFlags dstAccess,
-                           VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage) {
-            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            b.srcAccessMask = srcAccess; b.dstAccessMask = dstAccess;
-            b.oldLayout = from; b.newLayout = to;
-            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            b.image = t.image; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        auto barrier = [&](VkImageLayout from, VkImageLayout to, VkAccessFlags srcAccess,
+                           VkAccessFlags dstAccess, VkPipelineStageFlags srcStage,
+                           VkPipelineStageFlags dstStage) {
+            VkImageMemoryBarrier b{};
+            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b.srcAccessMask = srcAccess;
+            b.dstAccessMask = dstAccess;
+            b.oldLayout = from;
+            b.newLayout = to;
+            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = t.image;
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             thumbVk_.CmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &b);
         };
         barrier(VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -797,7 +885,8 @@ class Editor {
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         thumbVk_.EndCommandBuffer(cmd);
-        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        VkSubmitInfo submit{};
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.commandBufferCount = 1; submit.pCommandBuffers = &cmd;
         thumbVk_.QueueSubmit(queue, 1, &submit, VK_NULL_HANDLE);
         thumbVk_.QueueWaitIdle(queue);
@@ -805,7 +894,8 @@ class Editor {
         thumbVk_.DestroyBuffer(device, staging, nullptr);
         thumbVk_.FreeMemory(device, stagingMemory, nullptr);
 
-        VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        VkImageViewCreateInfo viewInfo{};
+        viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         viewInfo.image = t.image; viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
         viewInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
         viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -816,13 +906,198 @@ class Editor {
 #endif
     static const char* kindGlyph(const std::string& kind) {
         if (kind == "mesh") return icon::Cube;
+        if (kind == "script")
+            return icon::Code;
         if (kind == "texture") return icon::BoundingBox;
         if (kind == "material") return icon::Palette;
         if (kind == "schema") return icon::FileCode;
         if (kind == "scene") return icon::TreeStructure;
         return icon::Package;
     }
+    void liveMessage(const std::string &message) {
+        status_ = message;
+        buildLog_.push_back(message);
+        if (buildLog_.size() > 2000)
+            buildLog_.erase(buildLog_.begin());
+        std::cout << "Live: " << message << std::endl;
+    }
+    void setStartupScript(const std::string &id) {
+        if (!project_ || play_)
+            return;
+        auto old = project_->startupScript;
+        project_->startupScript = id;
+        try {
+            project_->save();
+            status_ = "Startup script saved.";
+        } catch (...) {
+            project_->startupScript = old;
+            throw;
+        }
+    }
+    void liveControls() {
+        if (!project_)
+            return;
+        ImGui::BeginDisabled(play_ != nullptr || busy());
+        auto *startup = findAsset(project_->startupScript);
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::BeginCombo("##startup-script", startup ? startup->name.c_str() : "No startup script")) {
+            if (ImGui::Selectable("No startup script", project_->startupScript.empty()))
+                try {
+                    setStartupScript("");
+                } catch (const std::exception &e) {
+                    status_ = e.what();
+                }
+            for (const auto &a : project_->assets)
+                if (a.kind == "script" && ImGui::Selectable(a.name.c_str(), a.id == project_->startupScript))
+                    try {
+                        setStartupScript(a.id);
+                    } catch (const std::exception &e) {
+                        status_ = e.what();
+                    }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("SAGE script entry: main(). Source files use .sage or .sagescript.");
+        ImGui::EndDisabled();
+        ImGui::Checkbox("Live reload", &autoReload_);
+        ImGui::SameLine();
+        ImGui::Checkbox("PBR preview", &shaded_);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Lit collider geometry on a SAGE Vulkan viewport. The SDK-free view uses Ink "
+                              "material proxies; it does not show exact mesh silhouettes.");
+        const auto *material = findAsset(previewMaterial_);
+        ImGui::BeginDisabled(busy());
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::BeginCombo("##preview-material",
+                              material ? material->name.c_str() : "Default preview material")) {
+            if (ImGui::Selectable("Default preview material", previewMaterial_.empty())) {
+                previewMaterial_.clear();
+                sceneRenderer_.reset();
+                sceneRenderError_.clear();
+            }
+            for (const auto &a : project_->assets)
+                if (a.kind == "material" && ImGui::Selectable(a.name.c_str(), a.id == previewMaterial_)) {
+                    previewMaterial_ = a.id;
+                    sceneRenderError_.clear();
+                    materialBuildQueued_ = true;
+                }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip(
+                "The first named material in this source shades the scene's collider geometry.");
+        ImGui::EndDisabled();
+        if (play_ && play_->session().hasScript()) {
+            ImGui::TextDisabled("SCRIPT · generation %llu",
+                                (unsigned long long)play_->session().scriptGeneration());
+            if (ImGui::TreeNode("Script globals")) {
+                for (const auto &g : play_->session().scriptGlobals()) {
+                    if (g.type == 1)
+                        ImGui::Text("%s = %.6g", g.name.c_str(), g.number);
+                    else
+                        ImGui::TextWrapped("%s = %s", g.name.c_str(), g.text.c_str());
+                }
+                ImGui::TreePop();
+            }
+        }
+    }
+    void pollLiveSources() {
+        if (!project_) return;
+        if (!liveScanTask_.valid()) {
+            auto now = std::chrono::steady_clock::now();
+            if (now-lastLiveScan_ < std::chrono::milliseconds(500)) return;
+            lastLiveScan_=now;
+            liveScanTask_=std::async(std::launch::async,[watcher=liveSources_,project=*project_,generation=liveProjectGeneration_]() mutable {
+                auto changes=watcher.poll(project);
+                return LiveScan{std::move(watcher),std::move(changes),generation};
+            });
+            return;
+        }
+        if (liveScanTask_.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
+        LiveScan scan;
+        try {scan=liveScanTask_.get();}catch(const std::exception& e){liveMessage("Live source scan failed: "+std::string(e.what()));return;}
+        if(scan.generation!=liveProjectGeneration_)return;
+        liveSources_=std::move(scan.sources);
+        for (const auto &change : scan.changes) {
+            if (!autoReload_ || !findAsset(change.asset))
+                continue;
+            if (!change.error.empty()) {
+                liveMessage("Live reload kept the last good version: " + change.error);
+                continue;
+            }
+            if (change.kind == "material" && change.asset == previewMaterial_)
+                materialBuildQueued_ = true;
+            if (change.kind == "script" && play_ && change.asset == liveScriptId_) {
+                try {
+                    auto *asset = findAsset(change.asset);
+                    auto path = project_->sourcePath(*asset);
+                    play_->session().reloadScript({readText(path), asset->name, "main"});
+                    play_->document().simulated();
+                    liveMessage("Reloaded " + asset->name +
+                                " · globals preserved · new replay epoch at tick " +
+                                std::to_string(play_->session().tick()));
+                } catch (const std::exception &e) {
+                    liveMessage("Script reload rejected; last good version retained: " +
+                                std::string(e.what()));
+                }
+            }
+        }
+    }
+    void prepareSceneImage() {
+        auto *doc = shownScene();
+        if (!doc || !project_ || !shaded_)
+            return;
+        try {
+            if (!sceneRenderError_.empty())
+                return;
+            if (!sceneRenderer_) {
+                auto sdk = std::find_if(sdks_.begin(), sdks_.end(),
+                                        [&](const auto &s) { return s.id == project_->sdkId; });
+                if (sdk == sdks_.end())
+                    return;
+                sceneRenderer_ = loadSageRenderer(*sdk);
+                if (auto *material = findAsset(previewMaterial_)) {
+                    auto pack = project_->root() / "Build/assets.sagepack";
+                    if (fs::exists(pack))
+                        sceneRenderer_->material(pack, material->virtualPath);
+                }
+            }
+            if (backend_ && backend_->sceneSupport().empty())
+                return;
+            const auto &c = sceneView_.camera;
+            std::array<float, 9> key{c.target[0], c.target[1], c.target[2], c.yaw,      c.pitch,
+                                     c.distance,  c.fovY,      sizes_[0].x, sizes_[0].y};
+            auto revision = sceneRenderer_->materialRevision();
+            if (lastRenderedDoc_ == doc && lastRenderRevision_ == doc->revision() &&
+                lastRenderCamera_ == key && lastMaterialRevision_ == revision &&
+                !sceneImage_.pixels.rgba.empty())
+                return;
+            float width = std::clamp(sizes_[0].x, 1.f, 640.f),
+                  height = std::max(1.f, sizes_[0].y * width / std::max(1.f, sizes_[0].x));
+            if (height > 640) {
+                width *= 640 / height;
+                height = 640;
+            }
+            RenderCamera camera;
+            camera.eye = c.eye();
+            camera.target = c.target;
+            camera.fovDegrees = c.fovY * 180 / math::pi;
+            auto pixels = sceneRenderer_->render(doc->world(), camera, uint32_t(width), uint32_t(height));
+            if (backend_)
+                backend_->waitIdle();
+            destroyThumbGpu(sceneImage_);
+            sceneImage_.pixels = {int(pixels.width), int(pixels.height), std::move(pixels.rgba)};
+            lastRenderedDoc_ = doc;
+            lastRenderRevision_ = doc->revision();
+            lastRenderCamera_ = key;
+            lastMaterialRevision_ = revision;
+        } catch (const std::exception &e) {
+            sceneRenderError_ = e.what();
+            status_ = "PBR preview unavailable: " + sceneRenderError_;
+        }
+    }
     void poll() {
+        pollLiveSources();
         {
             std::lock_guard<std::mutex> lock(dialog_->mutex);
             if (!dialog_->error.empty()) { status_ = dialog_->error; dialog_->error.clear(); }
@@ -847,8 +1122,18 @@ class Editor {
             catch(const std::exception& e) { status_=e.what(); }
         }
         mergeThumbs();
+        if (materialBuildQueued_ && !busy()) {
+            materialBuildQueued_ = false;
+            buildProjectAssets();
+        }
         if(buildTask_.valid() && buildTask_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
             try { lastBuild_=buildTask_.get(); buildLog_=lastBuild_->diagnostics;
+                if (sceneRenderer_)
+                    if (auto *material = findAsset(previewMaterial_)) {
+                        sceneRenderer_->material(lastBuild_->output, material->virtualPath);
+                        liveMessage("Material reloaded: " + material->name + " · handle " +
+                                    std::to_string(sceneRenderer_->materialHandle()));
+                    }
                 status_="Build complete · " + std::to_string(lastBuild_->rebuilt) + " rebuilt · " + std::to_string(lastBuild_->cached) + " cached";
                 if (scene_ && scene_->dirty()) status_ += " · unsaved edits to " + scene_->name() + " were not built";
                 for (auto* d : dirtySchemas()) status_ += " · unsaved edits to " + d->name() + " were not built";
@@ -1346,6 +1631,7 @@ class Editor {
         }
         ScenePanels::Requests requests;
         ImGui::Begin(pane::scene.c_str());
+        liveControls();
         if (scene_) {
             nodo::eyebrow(fonts_, ("SCENE / " + scene_->name() + (scene_->dirty() ? "  ·  UNSAVED" : "")).c_str());
             if (scenePanels_.outliner(*shownScene(), fonts_, requests, status_)) inspectEntity_ = true;
@@ -1399,12 +1685,25 @@ class Editor {
             ImGui::Spacing(); ImGui::SetCursorPosX(left);
             if (nodo::button(icon::Package, "Choose engine SDK", "Open engine preferences", true)) showPreferences(0);
         } else {
-            const std::string title = scene_ ? "SCENE / " + scene_->name() + (play_ ? "  ·  PLAYING" : scene_->dirty() ? "  ·  UNSAVED" : "") : "SCENE / NONE OPEN";
+            const std::string title =
+                scene_ ? "SCENE / " + scene_->name() +
+                             (shaded_ && (!backend_ || !backend_->sceneSupport().empty()) ? "  ·  INK PROXIES"
+                                                                                          : "") +
+                             (play_             ? "  ·  PLAYING"
+                              : scene_->dirty() ? "  ·  UNSAVED"
+                                                : "")
+                       : "SCENE / NONE OPEN";
             nodo::eyebrow(fonts_, title.c_str());
             SceneDocument* shown = shownScene();
             const Guid before = shown ? shown->selection() : Guid{};
-            const ImVec2 size = sceneView_.draw(shown, backend_ ? textures_[0] : ImTextureID{}, fonts_, status_, scene_ ? PlayBar::height() : 0);
-            if (backend_) sizes_[0] = size;
+            const ImVec2 size = sceneView_.draw(shown,
+                                                shown && shaded_ && sceneImage_.texture &&
+                                                        (!backend_ || !backend_->sceneSupport().empty())
+                                                    ? sceneImage_.texture
+                                                : backend_ ? textures_[0]
+                                                           : ImTextureID{},
+                                                fonts_, status_, scene_ ? PlayBar::height() : 0);
+            sizes_[0] = size;
             if (shown && shown->selection() != before) inspectEntity_ = true;
             if (scene_ && sceneView_.takeDeleteRequest()) deleteSelection();
             if (scene_) {
@@ -1478,6 +1777,7 @@ class Editor {
         ImGui::End();
         ImGui::Begin(pane::activity.c_str());
         nodo::eyebrow(fonts_, "WORKSPACE ACTIVITY"); nodo::rule(); ImGui::TextWrapped("%s", status_.c_str());
+        if(!sceneRenderError_.empty())ImGui::TextWrapped("PBR preview: %s",sceneRenderError_.c_str());
         if (!active_.empty()) { nodo::eyebrow(fonts_, "ACTIVE ENGINE"); nodo::mono(fonts_, active_.c_str()); }
         for(auto& line:buildLog_)ImGui::TextWrapped("%s",line.c_str());
         if(buildTask_.valid() && ImGui::Button("Cancel asset build"))cancelBuild_=true;
@@ -1540,7 +1840,10 @@ class Editor {
                         if(scene_ && scene_->assetId()==target->id) throw std::runtime_error("Close the scene before removing it from the project.");
                         project_->removeAsset(target->id);
                         auto it=thumbs_.find(target->id);
-                        if(it!=thumbs_.end()){destroyThumbGpu(it->second);thumbs_.erase(it);}
+                        if (it != thumbs_.end()) {
+                            retireThumbGpu(it->second);
+                            thumbs_.erase(it);
+                        }
                         if(selectedAsset_==target->id)selectedAsset_.clear();
                         status_="Removed " + target->name + " from the project.";
                     } catch(const std::exception& e) { status_=e.what(); }
@@ -1561,19 +1864,22 @@ class Editor {
     }
 
 public:
-    Editor(Registry& registry, bool preferences, fs::path initialProject, std::string initialScene, fs::path screenshot, int width, int height,
-           std::string initialAsset, std::string initialEntity, PlayLaunch playLaunch)
-        : registry_(registry), preferences_(preferences), preferencesFocus_(preferences),
-          initialProject_(std::move(initialProject)), screenshotPath_(std::move(screenshot)), initialScene_(std::move(initialScene)),
-          initialAsset_(std::move(initialAsset)), initialEntity_(std::move(initialEntity)), playLaunch_(playLaunch),
-          windowWidth_(width), windowHeight_(height) {
-        std::strncpy(hostTarget_, hostTriple().c_str(), sizeof(hostTarget_) - 1);
-    }
+  Editor(Registry &registry, bool preferences, fs::path initialProject, std::string initialScene,
+         fs::path screenshot, int width, int height, std::string initialAsset, std::string initialEntity,
+         PlayLaunch playLaunch)
+      : registry_(registry), preferences_(preferences), preferencesFocus_(preferences),
+        playLaunch_(playLaunch), initialProject_(std::move(initialProject)),
+        screenshotPath_(std::move(screenshot)), initialScene_(std::move(initialScene)),
+        initialAsset_(std::move(initialAsset)), initialEntity_(std::move(initialEntity)), windowWidth_(width),
+        windowHeight_(height) {
+      std::strncpy(hostTarget_, hostTriple().c_str(), sizeof(hostTarget_) - 1);
+  }
     ~Editor() {
         cancelBuild_=true;
         if(buildTask_.valid())buildTask_.wait();
         if(projectTask_.valid())projectTask_.wait();
         if(thumbTask_.valid())thumbTask_.wait();
+        if(liveScanTask_.valid())liveScanTask_.wait();
         if (import_.valid()) import_.wait();
         try { closeWindow(); } catch (...) {}
         if (ImGui::GetCurrentContext()) ImGui::DestroyContext();
@@ -1630,7 +1936,13 @@ public:
             auto asset = std::find_if(project_->assets.begin(), project_->assets.end(),
                 [&](const ProjectAsset& a) { return sceneTitle(a) == initialAsset_ || a.name == initialAsset_ || a.id == initialAsset_; });
             if (asset == project_->assets.end()) throw std::runtime_error("Project " + project_->name + " has no asset named " + initialAsset_);
-            selectedAsset_ = asset->id; inspectEntity_ = false; focusInspector_ = true;
+            selectedAsset_ = asset->id;
+            if (asset->kind == "material") {
+                previewMaterial_ = asset->id;
+                materialBuildQueued_ = true;
+            }
+            inspectEntity_ = false;
+            focusInspector_ = true;
             if (asset->kind == "schema" && !schemaDocument(*asset)) {
                 auto why = schemaErrors_.count(asset->id) ? schemaErrors_[asset->id] : schemaRuntimeError_;
                 throw std::runtime_error("Cannot open " + asset->name + ": " + why);
@@ -1672,11 +1984,27 @@ public:
             if (quit_) break;
             int width, height; SDL_GetWindowSizeInPixels(window_, &width, &height);
             if (width <= 0 || height <= 0 || (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)) { SDL_Delay(20); continue; }
+            collectRetiredThumbs();
+            prepareSceneImage();
 #ifdef SAGELAB_IMGUI_HAS_VULKAN
             NativePass pass{};
             if (backend_) {
                 backend_->resize(width, height); backend_->beginFrame();
-                for (unsigned i = 0; i < 2; ++i) images_[i] = backend_->clearViewport(i, unsigned(sizes_[i].x * io.DisplayFramebufferScale.x), unsigned(sizes_[i].y * io.DisplayFramebufferScale.y), {0.075f, 0.086f, 0.091f, 1});
+                for (unsigned i = 0; i < 2; ++i) {
+                    unsigned w = unsigned(sizes_[i].x * io.DisplayFramebufferScale.x),
+                             h = unsigned(sizes_[i].y * io.DisplayFramebufferScale.y);
+                    if (i == 0 && shownScene() && shaded_ && backend_->sceneSupport().empty()) {
+                        auto &c = sceneView_.camera;
+                        RenderCamera camera;
+                        camera.eye = c.eye();
+                        camera.target = c.target;
+                        camera.fovDegrees = c.fovY * 180 / math::pi;
+                        images_[i] = backend_->renderScene(i, w, h, shownScene()->world(), camera,
+                                                           sceneRenderer_ ? sceneRenderer_->previewMaterial()
+                                                                          : SceneMaterial{});
+                    } else
+                        images_[i] = backend_->clearViewport(i, w, h, {0.075f, 0.086f, 0.091f, 1});
+                }
                 pass = backend_->beginUi();
                 if (!vulkanReady_) {
                     auto device = backend_->nativeDevice(); ImGui_ImplVulkan_InitInfo info{};
@@ -1726,6 +2054,12 @@ public:
                 SDL_RenderPresent(renderer_);
             }
             ++rendered_;
+            if (rendered_ == 1)
+                std::cout << "Mochi Club: ready"
+                          << (play_ ? " · script generation " +
+                                          std::to_string(play_->session().scriptGeneration())
+                                    : "")
+                          << std::endl;
         }
         unsigned thumbnails = 0;
         for (const auto& entry : thumbs_) if (entry.second.texture) ++thumbnails;

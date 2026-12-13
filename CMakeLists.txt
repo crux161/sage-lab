@@ -10,6 +10,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(SAGELAB_USE_SYSTEM_SDL3 "Use a preinstalled system SDL3 package instead of third_party/SDL" OFF)
 option(SAGELAB_ENABLE_VULKAN "Enable Dear ImGui Vulkan backend when Vulkan headers are available" ON)
+option(SAGELAB_TEST_EDITOR_GUI "Run desktop editor live-reload integration test" OFF)
 option(SAGELAB_BUILD_TESTS "Build SAGE-Lab validation tests" ON)
 
 # SAGE is NEVER embedded or statically linked into SAGE-Lab.
@@ -56,6 +57,8 @@ target_link_libraries(sagelab_core PUBLIC json-c::json-c OpenSSL::Crypto LibArch
 add_library(sagelab_sage_backend STATIC
     src/backends/sage/sage_backend.cpp
     src/backends/sage/sage_play.cpp
+    src/backends/sage/sage_render.cpp
+    src/backends/sage/gpu_scene.cpp
     src/backends/sage/sage_scene.cpp
     src/backends/sage/sage_schema.cpp
     src/backends/sage/schema_ini.cpp
@@ -126,3 +129,29 @@ install(TARGETS sage-lab BUNDLE DESTINATION . RUNTIME DESTINATION bin)
 message(STATUS
     "Configured ${PROJECT_NAME} ${PROJECT_VERSION} "
     "(standalone zero-embed editor, system_sdl3=${SAGELAB_USE_SYSTEM_SDL3}, vulkan=${SAGELAB_ENABLE_VULKAN})")
+
+# Original editor shaders, compiled independently of any engine SDK checkout.
+find_program(SAGELAB_GLSLC glslc)
+if(SAGELAB_GLSLC)
+    foreach(stage vert frag)
+        set(shader "${CMAKE_CURRENT_BINARY_DIR}/shaders/scene.${stage}.spv")
+        add_custom_command(OUTPUT "${shader}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+            COMMAND "${SAGELAB_GLSLC}" --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/resources/shaders/scene.${stage}" -o "${shader}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/shaders/scene.${stage}" VERBATIM)
+        list(APPEND SAGELAB_SCENE_SHADERS "${shader}")
+    endforeach()
+    add_custom_target(sagelab_shaders ALL DEPENDS ${SAGELAB_SCENE_SHADERS})
+    add_dependencies(sage-lab sagelab_shaders)
+    add_dependencies(sagelab_sage_backend sagelab_shaders)
+    target_compile_definitions(sagelab_sage_backend PUBLIC SAGELAB_HAS_SCENE_SHADERS=1)
+    if(APPLE)
+        set_source_files_properties(${SAGELAB_SCENE_SHADERS} PROPERTIES GENERATED TRUE MACOSX_PACKAGE_LOCATION "Resources/shaders")
+        target_sources(sage-lab PRIVATE ${SAGELAB_SCENE_SHADERS})
+    else()
+        add_custom_command(TARGET sage-lab POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders" "$<TARGET_FILE_DIR:sage-lab>/shaders")
+        install(FILES ${SAGELAB_SCENE_SHADERS} DESTINATION share/sage-lab/shaders)
+    endif()
+else()
+    message(STATUS "glslc not found: the shaded scene viewport will be unavailable; wireframe editing and Ink material previews remain available")
+endif()

@@ -12,7 +12,7 @@ struct ProjectAsset {
 class Project {
 public:
     std::filesystem::path manifest;
-    std::string name, sdkId, toolchainId;
+    std::string name, sdkId, toolchainId, startupScript;
     std::vector<ProjectAsset> assets;
     static Project create(const std::filesystem::path&, const std::string& name,
                           const std::string& sdk, const std::string& toolchain);
