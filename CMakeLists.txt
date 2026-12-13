@@ -38,18 +38,41 @@ find_package(Threads REQUIRED)
 add_library(sagelab_core STATIC
     src/core/json.cpp
     src/project/project.cpp
+    src/project/journal.cpp
+    src/project/play_controller.cpp
+    src/project/scene_document.cpp
+    src/project/schema_document.cpp
     src/asset_browser/thumbnail.cpp
     src/engine/registry.cpp
+    src/engine/scene.cpp
+    src/engine/schema.cpp
+    src/viewport/gizmo.cpp
 )
 target_include_directories(sagelab_core PUBLIC src)
 target_include_directories(sagelab_core PRIVATE third_party/stb)
 target_compile_features(sagelab_core PUBLIC cxx_std_17)
 target_link_libraries(sagelab_core PUBLIC json-c::json-c OpenSSL::Crypto LibArchive::LibArchive)
 
-add_library(sagelab_sage_backend STATIC src/backends/sage/sage_backend.cpp src/build/build.cpp)
+add_library(sagelab_sage_backend STATIC
+    src/backends/sage/sage_backend.cpp
+    src/backends/sage/sage_play.cpp
+    src/backends/sage/sage_scene.cpp
+    src/backends/sage/sage_schema.cpp
+    src/backends/sage/schema_ini.cpp
+    src/backends/sage/sdk_header.cpp
+    src/build/build.cpp
+)
 target_link_libraries(sagelab_sage_backend PUBLIC sagelab_core SDL3::SDL3)
 
-add_executable(sage-lab src/app/main.cpp src/app/app.cpp src/ui/nodo.cpp)
+add_executable(sage-lab
+    src/app/main.cpp
+    src/app/app.cpp
+    src/ui/nodo.cpp
+    src/viewport/scene_view.cpp
+    src/viewport/play_bar.cpp
+    src/viewport/scene_panels.cpp
+    src/inspector/property_grid.cpp
+)
 if(APPLE)
     set_target_properties(sage-lab PROPERTIES
         MACOSX_BUNDLE TRUE

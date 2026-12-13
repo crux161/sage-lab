@@ -28,5 +28,7 @@ void mono(const Fonts& fonts, const char* text);
 void badge(const char* text, ImVec4 foreground = color::accent);
 void rule();
 bool button(const char* glyph, const char* text, const char* tooltip = nullptr, bool primary = false, ImVec2 size = {});
+// Icon-only tool toggle for compact tool rows; always carries a tooltip.
+bool tool(const char* glyph, bool active, const char* tooltip);
 float empty(const Fonts& fonts, const char* glyph, const char* title, const char* description, float maxWidth = 280);
 }

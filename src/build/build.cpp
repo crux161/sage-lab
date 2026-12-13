@@ -68,7 +68,7 @@ BuildReport buildProject(const Project& project,const Sdk& chosen,const std::str
     for(auto& a:project.assets) {
         if(cancel.load())throw std::runtime_error("Build cancelled");
         auto path=project.sourcePath(a).string();
-        const char* entry=a.kind=="mesh"?"sage_pack_add_mesh":a.kind=="texture"?"sage_pack_add_texture":a.kind=="material"?"sage_pack_add_material":a.kind=="schema"?"sage_pack_add_schema":"sage_pack_add_blob";
+        const char* entry=a.kind=="mesh"?"sage_pack_add_mesh":a.kind=="texture"?"sage_pack_add_texture":a.kind=="material"?"sage_pack_add_material":a.kind=="schema"?"sage_pack_add_schema":a.kind=="scene"?"sage_pack_add_scene":"sage_pack_add_blob";
         ok(pack.symbol<int(*)(void*,const char*,const char*)>(entry)(ctx.value,a.virtualPath.c_str(),path.c_str()),"Register "+a.name);
     }
     PackStats stats{};

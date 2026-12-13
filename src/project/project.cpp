@@ -24,6 +24,7 @@ std::string kind(const fs::path& path) {
     if(ext==".gltf" || ext==".glb") return "mesh";
     if(ext==".png" || ext==".jpg" || ext==".jpeg" || ext==".tga" || ext==".hdr")return "texture";
     if(ext==".ini")return path.stem().extension()==".mat" ? "material" : "schema";
+    if(ext==".scene")return "scene";
     return "blob";
 }
 }
@@ -62,7 +63,7 @@ Project Project::open(const fs::path& path) {
         ProjectAsset a{v.at("id").string(),v.at("name").string(),v.at("kind").string(),v.at("source").string(),v.at("virtual_path").string(),{}};
         require(a.id.size()==32 && a.id.find_first_not_of("0123456789abcdef")==std::string::npos,"Invalid asset identity");
         require(ids.insert(a.id).second,"Duplicate asset identity");
-        require(a.kind=="mesh" || a.kind=="texture" || a.kind=="material" || a.kind=="schema" || a.kind=="blob","Unsupported importer kind");
+        require(a.kind=="mesh" || a.kind=="texture" || a.kind=="material" || a.kind=="schema" || a.kind=="scene" || a.kind=="blob","Unsupported importer kind");
         (void)checked(p.root(),a.source,false); (void)relativePath(a.virtualPath);
         std::string folded=a.virtualPath; for(auto& c:folded)c=char(std::tolower((unsigned char)c));
         require(paths.insert(folded).second,"Duplicate asset virtual path");
@@ -104,6 +105,26 @@ void Project::importAsset(const fs::path& path) {
         assets.push_back(a);
         try { save(); } catch(...) { assets.pop_back(); throw; }
     } catch(...) { std::error_code ec; fs::remove_all(folder,ec); throw; }
+}
+const ProjectAsset& Project::createScene(const std::string& title,const std::vector<uint8_t>& scene) {
+    require(assets.size()<10000,"Project asset limit exceeded");
+    require(!title.empty() && title.size()<=64,"Scene names must contain 1–64 bytes");
+    for(unsigned char c:title)require(std::isalnum(c) || c==' ' || c=='-' || c=='_' || c>=0x80,"Scene names may use letters, digits, spaces, '-' and '_'");
+    require(title.front()!=' ' && title.back()!=' ',"Scene names cannot start or end with a space");
+    require(scene.size()>=8 && std::equal(scene.begin(),scene.begin()+8,"SAGEBIN1"),"Scene data must be SAGEBIN1");
+    ProjectAsset a; a.id=uid(); a.name=title+".scene"; a.kind="scene";
+    auto folded=[](std::string v){for(auto& c:v)c=char(std::tolower((unsigned char)c));return v;};
+    for(const auto& existing:assets)require(existing.kind!="scene" || folded(existing.name)!=folded(a.name),"This project already has a scene named "+title);
+    a.virtualPath="scene/"+a.id; a.source="Sources/"+a.id+"/"+a.name; a.dependencies={a.source};
+    auto folder=checked(root(),"Sources/"+a.id,false);
+    require(!fs::exists(folder),"Asset folder already exists");
+    try {
+        fs::create_directories(folder);
+        writeText(folder/a.name,std::string(scene.begin(),scene.end()));
+        assets.push_back(a);
+        try { save(); } catch(...) { assets.pop_back(); throw; }
+    } catch(...) { std::error_code ec; fs::remove_all(folder,ec); throw; }
+    return assets.back();
 }
 void Project::validateSources() const {
     for(const auto& a:assets) {

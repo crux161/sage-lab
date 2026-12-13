@@ -105,6 +105,19 @@ bool button(const char* glyph, const char* text, const char* tooltip, bool prima
     if (tooltip && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", tooltip);
     return pressed;
 }
+bool tool(const char* glyph, bool active, const char* tooltip) {
+    if (active) {
+        ImGui::PushStyleColor(ImGuiCol_Button, color::selected);
+        ImGui::PushStyleColor(ImGuiCol_Text, color::accent);
+    }
+    ImGui::PushID(tooltip);
+    const float side = ImGui::GetFrameHeight() + 6;
+    const bool pressed = ImGui::Button(glyph, {side, side});
+    ImGui::PopID();
+    if (active) ImGui::PopStyleColor(2);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", tooltip);
+    return pressed;
+}
 float empty(const Fonts& fonts, const char* glyph, const char* title, const char* description, float maxWidth) {
     auto available = ImGui::GetContentRegionAvail(); auto cursor = ImGui::GetCursorPos();
     float width = std::max(100.0f, std::min(maxWidth, available.x - 24));

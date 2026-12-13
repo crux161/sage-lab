@@ -138,10 +138,13 @@ Sdk Registry::importSdk(const fs::path& zip) const {
         auto dest = root_ / "engines" / sdk.id;
         if (fs::exists(dest)) { auto existing = validateSdk(dest); fs::remove_all(stage); return existing; }
         fs::rename(stage, dest);
-        sdk.root = dest;
-        sdk.engineLibrary = dest / sdk.engineLibrary.lexically_relative(stage);
-        sdk.packLibrary = dest / sdk.packLibrary.lexically_relative(stage);
-        sdk.packCli = dest / sdk.packCli.lexically_relative(stage);
+        // validateSdk canonicalized the staging root (e.g. /var → /private/var on
+        // macOS), so rebase the runtime paths from that root, not from `stage`.
+        const auto staged = sdk.root;
+        sdk.root = fs::canonical(dest);
+        sdk.engineLibrary = sdk.root / sdk.engineLibrary.lexically_relative(staged);
+        sdk.packLibrary = sdk.root / sdk.packLibrary.lexically_relative(staged);
+        sdk.packCli = sdk.root / sdk.packCli.lexically_relative(staged);
         return sdk;
     } catch (...) { fs::remove_all(stage); throw; }
 }
